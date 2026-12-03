@@ -1356,17 +1356,172 @@ fn handle_preflight_test(args: &serde_json::Map<String, Value>) -> String {
     }
 }
 
-/// Run the MCP management server on stdio.
-pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
-    let server = SignetMcpServer;
-    let service = rmcp::serve_server(server, rmcp::transport::stdio()).await?;
+/// Serve an MCP handler over arbitrary async reader/writer streams, replying
+/// with JSON-RPC `-32601 Method not found` to unknown pre-`initialize` probe
+/// requests (such as Antigravity's `server/discover`) instead of aborting.
+pub(crate) async fn serve_io<S, R, W>(
+    server: S,
+    reader: R,
+    mut writer: W,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    S: ServerHandler,
+    R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    W: tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    const UTF8_BOM: &[u8; 3] = b"\xEF\xBB\xBF";
+
+    let mut buf_reader = BufReader::new(reader);
+    let mut first_init_line = Vec::new();
+
+    loop {
+        first_init_line.clear();
+        let n = buf_reader.read_until(b'\n', &mut first_init_line).await?;
+        if n == 0 {
+            break;
+        }
+
+        let mut trimmed = first_init_line.as_slice();
+        if let Some(rest) = trimmed.strip_prefix(UTF8_BOM.as_slice()) {
+            trimmed = rest;
+        }
+        if let Some(rest) = trimmed.strip_suffix(b"\n") {
+            trimmed = rest;
+        }
+        if let Some(rest) = trimmed.strip_suffix(b"\r") {
+            trimmed = rest;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(trimmed) else {
+            break;
+        };
+
+        if map.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            break;
+        }
+
+        let Some(method) = map.get("method").and_then(Value::as_str) else {
+            break;
+        };
+
+        if method == "initialize" {
+            break;
+        }
+
+        if let Some(id) = map.get("id") {
+            if !id.is_number() && !id.is_string() {
+                break;
+            }
+            let response = if method == "ping" {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {},
+                })
+            } else {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32601,
+                        "message": format!("Method not found: {method}"),
+                    }
+                })
+            };
+            let mut out = serde_json::to_vec(&response)?;
+            out.push(b'\n');
+            writer.write_all(&out).await?;
+            writer.flush().await?;
+            continue;
+        }
+    }
+
+    let chained_reader = AsyncReadExt::chain(std::io::Cursor::new(first_init_line), buf_reader);
+    let service = rmcp::serve_server(server, (chained_reader, writer)).await?;
     service.waiting().await?;
     Ok(())
+}
+
+/// Run the MCP management server on stdio.
+pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
+    serve_io(SignetMcpServer, tokio::io::stdin(), tokio::io::stdout()).await
 }
 
 #[cfg(test)]
 mod secret_mask_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn antigravity_preinit_discover_returns_method_not_found_and_initializes() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (mut client_stream, server_stream) = tokio::io::duplex(8192);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+
+        let server_task = tokio::spawn(async move {
+            serve_io(SignetMcpServer, server_read, server_write)
+                .await
+                .map_err(|e| e.to_string())
+        });
+
+        let (client_read, mut client_write) = tokio::io::split(&mut client_stream);
+        let mut client_lines = BufReader::new(client_read).lines();
+
+        client_write
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{}}\n",
+            )
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        let discover_line = client_lines.next_line().await.unwrap().expect(
+            "server closed connection on pre-init server/discover instead of returning -32601",
+        );
+        let discover_resp: Value = serde_json::from_str(&discover_line).unwrap();
+        assert_eq!(discover_resp["id"], 1);
+        assert_eq!(discover_resp["error"]["code"], -32601);
+
+        client_write
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"antigravity-cli\",\"version\":\"1.5.23\"}}}\n",
+            )
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        let init_line = client_lines.next_line().await.unwrap().unwrap();
+        let init_resp: Value = serde_json::from_str(&init_line).unwrap();
+        assert_eq!(init_resp["id"], 2);
+        assert!(init_resp["result"]["capabilities"]["tools"].is_object());
+
+        client_write
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}\n",
+            )
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        let tools_line = client_lines.next_line().await.unwrap().unwrap();
+        let tools_resp: Value = serde_json::from_str(&tools_line).unwrap();
+        assert_eq!(tools_resp["id"], 3);
+        let tools = tools_resp["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "signet_list_rules"));
+
+        drop(client_lines);
+        drop(client_write);
+        drop(client_stream);
+        server_task
+            .await
+            .unwrap()
+            .expect("server exited with error");
+    }
 
     #[test]
     fn management_replies_show_masked_names_not_values() {
