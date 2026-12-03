@@ -1481,7 +1481,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(test)]
-mod secret_mask_tests {
+mod preinit_tests {
     use super::*;
 
     #[tokio::test]
@@ -1668,6 +1668,11 @@ mod secret_mask_tests {
             .unwrap()
             .expect("server exited with error");
     }
+}
+
+#[cfg(test)]
+mod secret_mask_tests {
+    use super::*;
 
     #[test]
     fn management_replies_show_masked_names_not_values() {
