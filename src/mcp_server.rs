@@ -1374,16 +1374,16 @@ where
     const UTF8_BOM: &[u8; 3] = b"\xEF\xBB\xBF";
 
     let mut buf_reader = BufReader::new(reader);
-    let mut first_init_line = Vec::new();
+    let mut line = Vec::new();
 
     loop {
-        first_init_line.clear();
-        let n = buf_reader.read_until(b'\n', &mut first_init_line).await?;
+        line.clear();
+        let n = buf_reader.read_until(b'\n', &mut line).await?;
         if n == 0 {
             return Ok(());
         }
 
-        let mut trimmed = first_init_line.as_slice();
+        let mut trimmed = line.as_slice();
         if let Some(rest) = trimmed.strip_prefix(UTF8_BOM.as_slice()) {
             trimmed = rest;
         }
@@ -1469,7 +1469,7 @@ where
         }
     }
 
-    let chained_reader = AsyncReadExt::chain(std::io::Cursor::new(first_init_line), buf_reader);
+    let chained_reader = AsyncReadExt::chain(std::io::Cursor::new(line), buf_reader);
     let service = rmcp::serve_server(server, (chained_reader, writer)).await?;
     service.waiting().await?;
     Ok(())
