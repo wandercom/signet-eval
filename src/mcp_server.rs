@@ -1397,16 +1397,30 @@ where
             continue;
         }
 
-        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(trimmed) else {
-            break;
+        let parsed = match serde_json::from_slice::<Value>(trimmed) {
+            Ok(val) => val,
+            Err(_) => continue,
         };
 
-        if map.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            break;
-        }
-
-        let Some(method) = map.get("method").and_then(Value::as_str) else {
-            break;
+        let Some((map, method)) = parsed.as_object().and_then(|map| {
+            if map.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+                return None;
+            }
+            let method = map.get("method").and_then(Value::as_str)?;
+            Some((map, method))
+        }) else {
+            let err = serde_json::json!({
+                "jsonrpc": "2.0",
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid request",
+                }
+            });
+            let mut out = serde_json::to_vec(&err)?;
+            out.push(b'\n');
+            writer.write_all(&out).await?;
+            writer.flush().await?;
+            continue;
         };
 
         if method == "initialize" {
@@ -1558,6 +1572,49 @@ mod secret_mask_tests {
             .await
             .unwrap()
             .expect("probe-then-close should exit cleanly");
+    }
+
+    #[tokio::test]
+    async fn unparsable_preinit_line_is_ignored_before_discover() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (mut client_stream, server_stream) = tokio::io::duplex(8192);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+
+        let server_task = tokio::spawn(async move {
+            serve_io(SignetMcpServer, server_read, server_write)
+                .await
+                .map_err(|e| e.to_string())
+        });
+
+        let (client_read, mut client_write) = tokio::io::split(&mut client_stream);
+        let mut client_lines = BufReader::new(client_read).lines();
+
+        client_write
+            .write_all(
+                b"not valid json\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1.0\"}}}\n",
+            )
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        let discover_line = client_lines.next_line().await.unwrap().unwrap();
+        let discover_resp: Value = serde_json::from_str(&discover_line).unwrap();
+        assert_eq!(discover_resp["id"], 1);
+        assert_eq!(discover_resp["error"]["code"], -32601);
+
+        let init_line = client_lines.next_line().await.unwrap().unwrap();
+        let init_resp: Value = serde_json::from_str(&init_line).unwrap();
+        assert_eq!(init_resp["id"], 2);
+        assert!(init_resp["result"]["capabilities"]["tools"].is_object());
+
+        drop(client_lines);
+        drop(client_write);
+        drop(client_stream);
+        server_task
+            .await
+            .unwrap()
+            .expect("server exited with error");
     }
 
     #[test]
