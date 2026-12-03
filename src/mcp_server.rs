@@ -1380,7 +1380,7 @@ where
         first_init_line.clear();
         let n = buf_reader.read_until(b'\n', &mut first_init_line).await?;
         if n == 0 {
-            break;
+            return Ok(());
         }
 
         let mut trimmed = first_init_line.as_slice();
@@ -1521,6 +1521,43 @@ mod secret_mask_tests {
             .await
             .unwrap()
             .expect("server exited with error");
+    }
+
+    #[tokio::test]
+    async fn eof_before_initialize_exits_cleanly() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (mut client_stream, server_stream) = tokio::io::duplex(4096);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+
+        let server_task = tokio::spawn(async move {
+            serve_io(SignetMcpServer, server_read, server_write)
+                .await
+                .map_err(|e| e.to_string())
+        });
+
+        let (client_read, mut client_write) = tokio::io::split(&mut client_stream);
+        let mut client_lines = BufReader::new(client_read).lines();
+
+        client_write
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{}}\n",
+            )
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        let discover_line = client_lines.next_line().await.unwrap().unwrap();
+        let discover_resp: Value = serde_json::from_str(&discover_line).unwrap();
+        assert_eq!(discover_resp["error"]["code"], -32601);
+
+        drop(client_lines);
+        drop(client_write);
+        drop(client_stream);
+        server_task
+            .await
+            .unwrap()
+            .expect("probe-then-close should exit cleanly");
     }
 
     #[test]
