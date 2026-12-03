@@ -1427,31 +1427,45 @@ where
             break;
         }
 
-        if let Some(id) = map.get("id") {
-            if !id.is_number() && !id.is_string() {
-                break;
+        match map.get("id") {
+            None | Some(Value::Null) => continue,
+            Some(id) if id.is_number() || id.is_string() => {
+                let response = if method == "ping" {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {},
+                    })
+                } else {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("Method not found: {method}"),
+                        }
+                    })
+                };
+                let mut out = serde_json::to_vec(&response)?;
+                out.push(b'\n');
+                writer.write_all(&out).await?;
+                writer.flush().await?;
+                continue;
             }
-            let response = if method == "ping" {
-                serde_json::json!({
+            Some(_) => {
+                let err = serde_json::json!({
                     "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {},
-                })
-            } else {
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
                     "error": {
-                        "code": -32601,
-                        "message": format!("Method not found: {method}"),
+                        "code": -32600,
+                        "message": "Invalid request",
                     }
-                })
-            };
-            let mut out = serde_json::to_vec(&response)?;
-            out.push(b'\n');
-            writer.write_all(&out).await?;
-            writer.flush().await?;
-            continue;
+                });
+                let mut out = serde_json::to_vec(&err)?;
+                out.push(b'\n');
+                writer.write_all(&out).await?;
+                writer.flush().await?;
+                continue;
+            }
         }
     }
 
@@ -1602,6 +1616,44 @@ mod secret_mask_tests {
         let discover_resp: Value = serde_json::from_str(&discover_line).unwrap();
         assert_eq!(discover_resp["id"], 1);
         assert_eq!(discover_resp["error"]["code"], -32601);
+
+        let init_line = client_lines.next_line().await.unwrap().unwrap();
+        let init_resp: Value = serde_json::from_str(&init_line).unwrap();
+        assert_eq!(init_resp["id"], 2);
+        assert!(init_resp["result"]["capabilities"]["tools"].is_object());
+
+        drop(client_lines);
+        drop(client_write);
+        drop(client_stream);
+        server_task
+            .await
+            .unwrap()
+            .expect("server exited with error");
+    }
+
+    #[tokio::test]
+    async fn null_id_preinit_message_is_skipped() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (mut client_stream, server_stream) = tokio::io::duplex(8192);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+
+        let server_task = tokio::spawn(async move {
+            serve_io(SignetMcpServer, server_read, server_write)
+                .await
+                .map_err(|e| e.to_string())
+        });
+
+        let (client_read, mut client_write) = tokio::io::split(&mut client_stream);
+        let mut client_lines = BufReader::new(client_read).lines();
+
+        client_write
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"server/discover\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1.0\"}}}\n",
+            )
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
 
         let init_line = client_lines.next_line().await.unwrap().unwrap();
         let init_resp: Value = serde_json::from_str(&init_line).unwrap();
