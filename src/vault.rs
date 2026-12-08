@@ -186,16 +186,25 @@ pub fn policy_hmac(session_key: &[u8; KEY_LEN], policy_content: &str) -> String 
 /// - No HMAC file but vault exists: false (fail closed — policy was modified without signing)
 /// - HMAC mismatch: false
 pub fn verify_policy_integrity(session_key: &[u8; KEY_LEN], policy_path: &std::path::Path) -> bool {
-    let hmac_path = policy_path.with_extension("hmac");
     let policy_content = match std::fs::read_to_string(policy_path) {
         Ok(c) => c,
         Err(_) => return true, // No policy file = ok (uses defaults)
     };
+    verify_policy_hmac(session_key, policy_path, &policy_content)
+}
+
+/// Verify the HMAC on the exact policy content supplied by the caller.
+pub(crate) fn verify_policy_hmac(
+    session_key: &[u8; KEY_LEN],
+    policy_path: &std::path::Path,
+    policy_content: &str,
+) -> bool {
+    let hmac_path = policy_path.with_extension("hmac");
     let expected = match std::fs::read_to_string(&hmac_path) {
         Ok(h) => h.trim().to_string(),
         Err(_) => return false, // Vault exists but no HMAC = fail closed
     };
-    let actual = policy_hmac(session_key, &policy_content);
+    let actual = policy_hmac(session_key, policy_content);
     actual == expected
 }
 
@@ -1162,6 +1171,15 @@ fn session_key_path() -> PathBuf {
 
 pub fn vault_exists() -> bool {
     meta_path().exists()
+}
+
+/// Detect a configured vault without treating inaccessible metadata as absent.
+pub(crate) fn policy_vault_exists() -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(meta_path()) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn pause_path() -> PathBuf {

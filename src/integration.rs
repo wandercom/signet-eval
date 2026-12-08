@@ -1,5 +1,5 @@
 //! Versioned, operation-scoped admission. An allow receipt records intent, not execution.
-use crate::{hook, policy, redaction, vault};
+use crate::{hook, policy, policy_signature, redaction, vault};
 use clap::Subcommand;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
@@ -68,10 +68,40 @@ fn effective(
     admission: bool,
 ) -> Result<(policy::CompiledPolicy, String, Option<vault::Vault>), &'static str> {
     let signing_key = vault::cached_session_key();
+    let compiled = match policy_signature::verify(policy_path, rules_path) {
+        Some(verified) => match verified.and_then(|files| {
+            files.verify_hmac(policy_path, rules_path, signing_key.as_ref())?;
+            Ok(files)
+        }) {
+            Ok(files) => {
+                validate_policy_source(&files.system, false)?;
+                if let Some(rules) = &files.rules {
+                    validate_policy_source(rules, true)?;
+                }
+                files.compile().map_err(|_| "policy_invalid")?
+            }
+            Err(error) => policy_signature::fallback(&error),
+        },
+        None => load_legacy_policy(policy_path, rules_path, signing_key.as_ref())?,
+    };
+    let fingerprint = json!({"binary":env!("CARGO_PKG_VERSION"),"adapter":ADAPTER_REVISION,"redaction":redaction::REVISION,"default":compiled.default_action.as_lowercase(),"rules":compiled.rules.iter().map(|r| json!({"name":r.name,"pattern":r.tool_regex.as_str(),"conditions":r.conditions,"action":r.action.as_lowercase(),"locked":r.locked,"reason":r.reason,"alternative":r.alternative,"gate":r.gate,"ensure":r.ensure,"inject":r.inject})).collect::<Vec<_>>()});
+    let loaded_vault = if admission && signing_key.is_some() {
+        Some(vault::try_load_vault().ok_or("vault_unavailable")?)
+    } else {
+        None
+    };
+    Ok((compiled, digest(&fingerprint), loaded_vault))
+}
+
+fn load_legacy_policy(
+    policy_path: &Path,
+    rules_path: &Path,
+    signing_key: Option<&[u8; 32]>,
+) -> Result<policy::CompiledPolicy, &'static str> {
     if vault::vault_exists() && signing_key.is_none() {
         return Err("vault_unavailable");
     }
-    if let Some(key) = &signing_key {
+    if let Some(key) = signing_key {
         for path in [policy_path, rules_path] {
             if path.exists() && !vault::verify_policy_integrity(key, path) {
                 return Err("policy_integrity_failed");
@@ -82,35 +112,29 @@ fn effective(
     for path in [policy_path, rules_path] {
         if path.exists() {
             let raw = std::fs::read_to_string(path).map_err(|_| "policy_unreadable")?;
-            let config = serde_yaml::from_str::<policy::PolicyConfig>(&raw);
-            let rules = serde_yaml::from_str::<Vec<policy::PolicyRule>>(&raw);
-            if config.is_err() && (path == policy_path || rules.is_err()) {
-                return Err("policy_invalid");
-            }
-            let parsed = match config {
-                Ok(config) => config,
-                Err(_) => policy::PolicyConfig {
-                    version: 1,
-                    default_action: policy::Decision::Allow,
-                    rules: rules.map_err(|_| "policy_invalid")?,
-                },
-            };
-            if policy::validate_policy(&parsed)
-                .iter()
-                .any(|diagnostic| diagnostic.severity == policy::DiagnosticSeverity::Error)
-            {
-                return Err("policy_invalid");
-            }
+            validate_policy_source(&raw, path != policy_path)?;
         }
     }
-    let compiled = policy::load_merged_policy(policy_path, rules_path);
-    let fingerprint = json!({"binary":env!("CARGO_PKG_VERSION"),"adapter":ADAPTER_REVISION,"redaction":redaction::REVISION,"default":compiled.default_action.as_lowercase(),"rules":compiled.rules.iter().map(|r| json!({"name":r.name,"pattern":r.tool_regex.as_str(),"conditions":r.conditions,"action":r.action.as_lowercase(),"locked":r.locked,"reason":r.reason,"alternative":r.alternative,"gate":r.gate,"ensure":r.ensure,"inject":r.inject})).collect::<Vec<_>>()});
-    let loaded_vault = if admission && signing_key.is_some() {
-        Some(vault::try_load_vault().ok_or("vault_unavailable")?)
-    } else {
-        None
+    Ok(policy::load_merged_policy(policy_path, rules_path))
+}
+
+fn validate_policy_source(raw: &str, allow_rule_list: bool) -> Result<(), &'static str> {
+    let parsed = match serde_yaml::from_str::<policy::PolicyConfig>(raw) {
+        Ok(config) => config,
+        Err(_) if allow_rule_list => policy::PolicyConfig {
+            version: 1,
+            default_action: policy::Decision::Allow,
+            rules: serde_yaml::from_str(raw).map_err(|_| "policy_invalid")?,
+        },
+        Err(_) => return Err("policy_invalid"),
     };
-    Ok((compiled, digest(&fingerprint), loaded_vault))
+    if policy::validate_policy(&parsed)
+        .iter()
+        .any(|diagnostic| diagnostic.severity == policy::DiagnosticSeverity::Error)
+    {
+        return Err("policy_invalid");
+    }
+    Ok(())
 }
 
 fn inactive() -> Option<&'static str> {

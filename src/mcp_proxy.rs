@@ -102,7 +102,14 @@ impl ServerHandler for ProxyServer {
             };
 
             // Reload policy on each call (hot-reload) with integrity verification
-            let current_policy = if let Some(ref v) = self.vault {
+            let signed_policy = crate::policy_signature::load_for_decision(
+                &self.policy_path,
+                &self.rules_path,
+                None,
+            );
+            let current_policy = if let Some(policy) = signed_policy {
+                policy
+            } else if let Some(ref v) = self.vault {
                 if !vault::verify_policy_integrity(v.session_key(), &self.policy_path) {
                     // Tampered system policy — use safe defaults
                     policy::default_policy()
