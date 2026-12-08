@@ -15,6 +15,12 @@
 //! Signatures come from `sign-policy`. The pinned key is the
 //! `SIGNET_POLICY_PUBKEY=` line. The signing seed is a throwaway 32-byte value
 //! generated in the test, never a fixture.
+//!
+//! `validate` reports whether signature checking is active by the words
+//! "active", "passed", and "failed", plus its exit code. Task admission
+//! (`integration describe` / `integration adjudicate`) denies a signed
+//! TaskCreate rule, and a missing or tampered signature stays deny: describe
+//! is not active and task enforcement is not ready.
 
 use serde_json::Value;
 use std::io::Write;
@@ -43,6 +49,14 @@ const CANARY_RULES: &str = r#"- name: headless_canary_deny
   tool_pattern: "^Bash$"
   conditions:
     - "contains(parameters, 'factory-canary-headless-7f3a')"
+  action: DENY
+  reason: canary
+"#;
+
+const TASK_CREATE_DENY: &str = r#"- name: deny_task_create
+  tool_pattern: "^TaskCreate$"
+  conditions:
+    - "true"
   action: DENY
   reason: canary
 "#;
@@ -358,5 +372,245 @@ fn assert_no_sig_files(dir: &Path) {
                 );
             }
         }
+    }
+}
+
+fn output_has_word(output: &str, word: &str) -> bool {
+    output
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| token == word)
+}
+
+fn validate(dir: &Path, pubkey: Option<&str>) -> (String, String, i32) {
+    let policy = dir.join("policy.yaml");
+    let rules = dir.join("rules.yaml");
+    let mut cmd = isolated(dir);
+    if let Some(key) = pubkey {
+        cmd.env("SIGNET_POLICY_PUBKEY", key);
+    }
+    let output = cmd
+        .args([
+            "--policy-path",
+            policy.to_str().unwrap(),
+            "--rules-path",
+            rules.to_str().unwrap(),
+            "validate",
+        ])
+        .output()
+        .expect("failed to start signet-eval");
+    (
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+        output.status.code().unwrap_or(-1),
+    )
+}
+
+fn integration(dir: &Path, action: &str, input: &Value, pubkey: Option<&str>) -> Value {
+    let policy = dir.join("policy.yaml");
+    let rules = dir.join("rules.yaml");
+    let mut cmd = isolated(dir);
+    if let Some(key) = pubkey {
+        cmd.env("SIGNET_POLICY_PUBKEY", key);
+    }
+    let mut child = cmd
+        .args([
+            "--policy-path",
+            policy.to_str().unwrap(),
+            "--rules-path",
+            rules.to_str().unwrap(),
+            "integration",
+            action,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to start signet-eval");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|_| panic!("invalid integration response: {stderr} {stdout}"))
+}
+
+fn admission_scope(dir: &Path) -> Value {
+    serde_json::json!({
+        "project_path": dir.to_str().unwrap(),
+        "session_id": "session-1",
+        "agent": "agent-1"
+    })
+}
+
+fn admission_request(dir: &Path, id: &str, state: &Value) -> Value {
+    let scoped = admission_scope(dir);
+    let source = serde_json::json!({"subject": "durable followup"});
+    serde_json::json!({
+        "protocol_version": 1,
+        "operation_id": id,
+        "session_id": "session-1",
+        "project_path": dir.to_str().unwrap(),
+        "agent": "agent-1",
+        "policy_revision": state["policy_revision"],
+        "source_tool": "TaskCreate",
+        "source_input": source,
+        "target_tool": "kindex.task.create",
+        "input": {
+            "operation": "create",
+            "args": {"title": "durable followup"},
+            "scope": scoped,
+            "source_input": source
+        }
+    })
+}
+
+fn write_task_deny(dir: &Path) {
+    std::fs::write(dir.join("policy.yaml"), PERMISSIVE_POLICY).unwrap();
+    std::fs::write(dir.join("rules.yaml"), TASK_CREATE_DENY).unwrap();
+}
+
+/// Falsifier: validate hides whether signature checking is active, or a bad
+/// signature still exits 0.
+#[test]
+fn validate_reports_signature_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(&policy, CANARY_POLICY).unwrap();
+
+    let (stdout, stderr, code) = validate(dir.path(), None);
+    assert_eq!(
+        code, 0,
+        "unset pin: validate exit {code}, stdout: {stdout}, stderr: {stderr}"
+    );
+
+    let pubkey = sign_policy(dir.path());
+    let (stdout, stderr, code) = validate(dir.path(), Some(&pubkey));
+    let output = format!("{stdout}{stderr}");
+    assert_eq!(code, 0, "valid signature: validate exit {code}: {output}");
+    assert!(
+        output_has_word(&output, "active"),
+        "valid signature did not report active: {output}"
+    );
+    assert!(
+        output_has_word(&output, "passed"),
+        "valid signature did not report passed: {output}"
+    );
+
+    std::fs::remove_file(signature_path(&policy)).unwrap();
+    let (stdout, stderr, code) = validate(dir.path(), Some(&pubkey));
+    let output = format!("{stdout}{stderr}");
+    assert_ne!(code, 0, "missing .sig: validate exited 0: {output}");
+    assert!(
+        output_has_word(&output, "active"),
+        "missing .sig did not report active: {output}"
+    );
+    assert!(
+        output_has_word(&output, "failed"),
+        "missing .sig did not report failed: {output}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(&policy, CANARY_POLICY).unwrap();
+    let pubkey = sign_policy(dir.path());
+    let mut tampered = std::fs::read(&policy).unwrap();
+    tampered.extend_from_slice(b"\n# tampered\n");
+    std::fs::write(&policy, tampered).unwrap();
+    let (stdout, stderr, code) = validate(dir.path(), Some(&pubkey));
+    let output = format!("{stdout}{stderr}");
+    assert_ne!(code, 0, "tampered policy: validate exited 0: {output}");
+    assert!(
+        output_has_word(&output, "active"),
+        "tampered policy did not report active: {output}"
+    );
+    assert!(
+        output_has_word(&output, "failed"),
+        "tampered policy did not report failed: {output}"
+    );
+}
+
+/// Falsifier: a signed user deny of TaskCreate is ignored and admission allows it.
+#[test]
+fn signed_rules_deny_task_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    write_task_deny(dir.path());
+    let pubkey = sign_policy(dir.path());
+    let state = integration(
+        dir.path(),
+        "describe",
+        &admission_scope(dir.path()),
+        Some(&pubkey),
+    );
+    assert_eq!(state["active"], true, "signed rules did not load: {state}");
+    let result = integration(
+        dir.path(),
+        "adjudicate",
+        &admission_request(dir.path(), "signed-task-deny", &state),
+        Some(&pubkey),
+    );
+    assert_eq!(result["decision"], "deny", "{result}");
+}
+
+/// Falsifier: a missing or tampered signature makes task admission allow.
+#[test]
+fn bad_signature_does_not_open_task_admission() {
+    for label in ["missing signature", "tampered signature"] {
+        let dir = tempfile::tempdir().unwrap();
+        write_task_deny(dir.path());
+        let pubkey = sign_policy(dir.path());
+        let state = integration(
+            dir.path(),
+            "describe",
+            &admission_scope(dir.path()),
+            Some(&pubkey),
+        );
+        assert_eq!(
+            state["active"], true,
+            "{label}: signed pair inactive: {state}"
+        );
+        let admitted = integration(
+            dir.path(),
+            "adjudicate",
+            &admission_request(dir.path(), "before-break", &state),
+            Some(&pubkey),
+        );
+        assert_eq!(admitted["decision"], "deny", "{label}: {admitted}");
+
+        if label == "missing signature" {
+            std::fs::remove_file(signature_path(&dir.path().join("rules.yaml"))).unwrap();
+        } else {
+            let sig = signature_path(&dir.path().join("rules.yaml"));
+            let mut bytes = std::fs::read(&sig).unwrap();
+            let digit = bytes
+                .iter_mut()
+                .find(|byte| byte.is_ascii_hexdigit())
+                .expect("signature file has no hex digit");
+            *digit = if *digit == b'a' { b'b' } else { b'a' };
+            std::fs::write(&sig, bytes).unwrap();
+        }
+
+        let state = integration(
+            dir.path(),
+            "describe",
+            &admission_scope(dir.path()),
+            Some(&pubkey),
+        );
+        assert_eq!(state["active"], false, "{label}: {state}");
+        assert_eq!(
+            state["capabilities"]["task_enforcement"]["ready"], false,
+            "{label}: {state}"
+        );
+        let result = integration(
+            dir.path(),
+            "adjudicate",
+            &admission_request(dir.path(), "after-break", &state),
+            Some(&pubkey),
+        );
+        assert_eq!(result["decision"], "deny", "{label}: {result}");
     }
 }
