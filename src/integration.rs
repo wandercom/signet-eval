@@ -69,19 +69,27 @@ fn effective(
 ) -> Result<(policy::CompiledPolicy, String, Option<vault::Vault>), &'static str> {
     let signing_key = vault::cached_session_key();
     let compiled = match policy_signature::verify(policy_path, rules_path) {
-        Some(verified) => match verified.and_then(|files| {
-            files.verify_hmac(policy_path, rules_path, signing_key.as_ref())?;
-            Ok(files)
-        }) {
-            Ok(files) => {
-                validate_policy_source(&files.system, false)?;
-                if let Some(rules) = &files.rules {
-                    validate_policy_source(rules, true)?;
-                }
-                files.compile().map_err(|_| "policy_invalid")?
+        Some(verified) => {
+            if signing_key.is_none() && !matches!(vault::policy_vault_exists(), Ok(false)) {
+                return Err("vault_unavailable");
             }
-            Err(error) => policy_signature::fallback(&error),
-        },
+            let files = verified
+                .and_then(|files| {
+                    if let Some(key) = signing_key.as_ref() {
+                        files.verify_hmac(policy_path, rules_path, Some(key))?;
+                    }
+                    Ok(files)
+                })
+                .map_err(|error| {
+                    eprintln!("WARNING: Policy signature/integrity check failed ({error}).");
+                    "policy_integrity_failed"
+                })?;
+            validate_policy_source(&files.system, false)?;
+            if let Some(rules) = &files.rules {
+                validate_policy_source(rules, true)?;
+            }
+            files.compile().map_err(|_| "policy_invalid")?
+        }
         None => load_legacy_policy(policy_path, rules_path, signing_key.as_ref())?,
     };
     let fingerprint = json!({"binary":env!("CARGO_PKG_VERSION"),"adapter":ADAPTER_REVISION,"redaction":redaction::REVISION,"default":compiled.default_action.as_lowercase(),"rules":compiled.rules.iter().map(|r| json!({"name":r.name,"pattern":r.tool_regex.as_str(),"conditions":r.conditions,"action":r.action.as_lowercase(),"locked":r.locked,"reason":r.reason,"alternative":r.alternative,"gate":r.gate,"ensure":r.ensure,"inject":r.inject})).collect::<Vec<_>>()});
