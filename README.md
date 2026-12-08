@@ -212,6 +212,30 @@ rules:
 
 Rules are evaluated in order — first match wins. Multiple conditions on a rule are AND'd. Rules with `locked: true` cannot be modified through the MCP management server.
 
+## Headless / hosted sandboxes
+
+On a trusted machine, use a private key file containing a 32-byte Ed25519 seed
+encoded as 64 lowercase hex characters, with an optional trailing newline.
+Sign the final policy files before deploying them.
+
+```bash
+signet-eval sign-policy --key /path/to/private-seed.hex
+```
+
+This writes `policy.yaml.sig` and, when `rules.yaml` exists, `rules.yaml.sig`
+beside their YAML files. Use `--policy-path` and `--rules-path` before
+`sign-policy` if the hook uses custom paths. The MCP server and proxy read
+policy files from `SIGNET_DIR` when it is set. Keep the seed on the signing
+machine. Ship the YAML files and their `.sig` sidecars read-only, and pin the
+printed `SIGNET_POLICY_PUBKEY=<64 hex characters>` in the sandbox's trusted
+environment.
+
+Run `signet-eval validate` with the pin set to record the signature result.
+`signet-eval validate --signature-status` also reports an unset pin as inactive.
+A missing or invalid signature, a malformed pin, or changed file bytes trigger
+a warning and the compiled safe defaults during evaluation. A configured vault
+requires its HMAC checks to pass as well. Re-sign after editing either file.
+
 ## ENSURE check context
 
 User-managed ENSURE scripts receive the original normalized tool name and input
