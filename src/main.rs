@@ -547,11 +547,15 @@ fn run() -> i32 {
         Some(Command::Sign) => match vault::try_load_vault() {
             Some(v) => {
                 let mut ok = true;
+                let mut wrote_policy_hmac = false;
                 match vault::sign_policy(v.session_key(), &policy_path) {
-                    Ok(_) => println!(
-                        "Policy signed: {}",
-                        policy_path.with_extension("hmac").display()
-                    ),
+                    Ok(_) => {
+                        wrote_policy_hmac = true;
+                        println!(
+                            "Policy signed: {}",
+                            policy_path.with_extension("hmac").display()
+                        );
+                    }
                     Err(e) => {
                         eprintln!("Error signing policy: {e}");
                         ok = false;
@@ -559,10 +563,13 @@ fn run() -> i32 {
                 }
                 if rules_path.exists() {
                     match vault::sign_policy(v.session_key(), &rules_path) {
-                        Ok(_) => println!(
-                            "Rules signed: {}",
-                            rules_path.with_extension("hmac").display()
-                        ),
+                        Ok(_) => {
+                            wrote_policy_hmac = true;
+                            println!(
+                                "Rules signed: {}",
+                                rules_path.with_extension("hmac").display()
+                            );
+                        }
                         Err(e) => {
                             eprintln!("Error signing rules: {e}");
                             ok = false;
@@ -582,7 +589,9 @@ fn run() -> i32 {
                         }
                     }
                 }
-                print_policy_resign_notice();
+                if wrote_policy_hmac {
+                    print_policy_resign_notice();
+                }
                 if ok {
                     0
                 } else {
@@ -591,7 +600,6 @@ fn run() -> i32 {
             }
             None => {
                 eprintln!("Vault not set up or locked (needed for signing key).");
-                print_policy_resign_notice();
                 1
             }
         },

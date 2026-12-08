@@ -245,7 +245,7 @@ pub fn verify(
         let system = String::from_utf8(system)
             .map_err(|_| VerificationError::UnreadablePolicy("Policy file is not UTF-8"))?;
         let rules = read_rules(rules_path)
-            .map_err(|_| VerificationError::IntegrityFailure("Cannot read rules file".into()))?;
+            .map_err(|_| VerificationError::UnreadablePolicy("Cannot read rules file"))?;
         if let Some(bytes) = &rules {
             verify_file(&key, rules_path, "rules", bytes)
                 .map_err(VerificationError::IntegrityFailure)?;

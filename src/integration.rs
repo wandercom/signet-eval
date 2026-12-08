@@ -89,7 +89,7 @@ fn effective(
                         error.message()
                     );
                     match error {
-                        VerificationError::InvalidPin => "policy_pin_invalid",
+                        VerificationError::InvalidPin => "policy_invalid",
                         VerificationError::UnreadablePolicy(_) => "policy_unreadable",
                         VerificationError::IntegrityFailure(_) => "policy_integrity_failed",
                     }
