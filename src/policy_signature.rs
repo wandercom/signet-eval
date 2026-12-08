@@ -88,7 +88,44 @@ fn stage_signature(
         .unwrap_or_else(|| Path::new("."));
     let mut staged = NamedTempFile::new_in(directory)?;
     writeln!(staged, "{}", encode_hex(&signature.to_bytes()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
     Ok((staged, sidecar))
+}
+
+fn parse_rule_bytes(bytes: &[u8]) -> Result<Vec<policy::PolicyRule>, &'static str> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "Rules file is not UTF-8")?;
+    policy::parse_rules(text).map_err(|_| "Invalid rules YAML")
+}
+
+fn validate_for_signing(system: &[u8], rules: Option<&[u8]>) -> Result<(), &'static str> {
+    let system = std::str::from_utf8(system).map_err(|_| "System policy file is not UTF-8")?;
+    let config = policy::parse_policy_config(system).map_err(|_| "Invalid system policy YAML")?;
+    if policy::validate_system_policy(&config)
+        .iter()
+        .any(|diagnostic| diagnostic.severity == policy::DiagnosticSeverity::Error)
+    {
+        return Err("System policy failed validation");
+    }
+    if let Some(rules) = rules {
+        let config = policy::PolicyConfig {
+            version: 1,
+            default_action: policy::Decision::Allow,
+            rules: parse_rule_bytes(rules)?,
+        };
+        if policy::validate_policy(&config)
+            .iter()
+            .any(|diagnostic| diagnostic.severity == policy::DiagnosticSeverity::Error)
+        {
+            return Err("User rules failed validation");
+        }
+    }
+    Ok(())
 }
 
 pub fn sign(key_path: &Path, policy_path: &Path, rules_path: &Path) -> Result<String, String> {
@@ -98,6 +135,7 @@ pub fn sign(key_path: &Path, policy_path: &Path, rules_path: &Path) -> Result<St
     let key = SigningKey::from_bytes(&seed);
     let policy = fs::read(policy_path).map_err(|err| format!("Cannot read policy file: {err}"))?;
     let rules = read_rules(rules_path).map_err(|err| format!("Cannot read rules file: {err}"))?;
+    validate_for_signing(&policy, rules.as_deref())?;
     let system = stage_signature(&key, policy_path, "policy", &policy)
         .map_err(|err| format!("Cannot stage policy signature: {err}"))?;
     let user = rules
@@ -115,26 +153,17 @@ pub fn sign(key_path: &Path, policy_path: &Path, rules_path: &Path) -> Result<St
     Ok(encode_hex(key.verifying_key().as_bytes()))
 }
 
-fn verify_file(
-    key: &VerifyingKey,
-    path: &Path,
-    role: &str,
-    contents: Vec<u8>,
-) -> Result<String, String> {
+fn verify_file(key: &VerifyingKey, path: &Path, role: &str, contents: &[u8]) -> Result<(), String> {
     let signature = read_hex::<64>(&signature_path(path), false)
         .map_err(|_| format!("Cannot read {role} signature"))?
         .ok_or_else(|| format!("Malformed {role} signature"))?;
-    key.verify_strict(
-        &message(role, &contents),
-        &Signature::from_bytes(&signature),
-    )
-    .map_err(|_| format!("Invalid {role} signature"))?;
-    String::from_utf8(contents).map_err(|_| format!("{role} file is not UTF-8"))
+    key.verify_strict(&message(role, contents), &Signature::from_bytes(&signature))
+        .map_err(|_| format!("Invalid {role} signature"))
 }
 
 pub struct VerifiedPolicy {
     pub system: String,
-    pub rules: Option<String>,
+    pub rules: Option<Vec<u8>>,
 }
 
 impl VerifiedPolicy {
@@ -162,13 +191,20 @@ impl VerifiedPolicy {
         Ok(())
     }
 
+    pub fn parse_rules(&self) -> Result<Option<Vec<policy::PolicyRule>>, &'static str> {
+        self.rules.as_deref().map(parse_rule_bytes).transpose()
+    }
+
     pub fn compile(&self) -> Result<policy::CompiledPolicy, &'static str> {
         let system =
             policy::parse_policy_config(&self.system).map_err(|_| "Invalid policy YAML")?;
-        let mut user_rules = Vec::new();
-        if let Some(rules) = &self.rules {
-            user_rules = policy::parse_rules(rules).map_err(|_| "Invalid rules YAML")?;
-        }
+        let user_rules = match self.parse_rules() {
+            Ok(rules) => rules.unwrap_or_default(),
+            Err(error) => {
+                eprintln!("WARNING: {error}. Using only the verified system policy.");
+                Vec::new()
+            }
+        };
         Ok(policy::compile_merged_policy(system, &user_rules))
     }
 }
@@ -184,11 +220,12 @@ pub fn verify(policy_path: &Path, rules_path: &Path) -> Option<Result<VerifiedPo
             .filter(|key| !key.is_weak())
             .ok_or("Malformed SIGNET_POLICY_PUBKEY")?;
         let system = fs::read(policy_path).map_err(|_| "Cannot read policy file")?;
-        let system = verify_file(&key, policy_path, "policy", system)?;
+        verify_file(&key, policy_path, "policy", &system)?;
+        let system = String::from_utf8(system).map_err(|_| "Policy file is not UTF-8")?;
         let rules = read_rules(rules_path).map_err(|_| "Cannot read rules file")?;
-        let rules = rules
-            .map(|bytes| verify_file(&key, rules_path, "rules", bytes))
-            .transpose()?;
+        if let Some(bytes) = &rules {
+            verify_file(&key, rules_path, "rules", bytes)?;
+        }
         Ok(VerifiedPolicy { system, rules })
     })())
 }

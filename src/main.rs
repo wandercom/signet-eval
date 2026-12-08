@@ -721,7 +721,7 @@ fn run() -> i32 {
             }
             // Validate user rules (if file exists)
             let user_rules = match &verified {
-                Some(files) => match files.rules.as_deref().map(policy::parse_rules).transpose() {
+                Some(files) => match files.parse_rules() {
                     Ok(rules) => rules,
                     Err(_) => {
                         eprintln!("ERROR: Invalid user rules YAML.");

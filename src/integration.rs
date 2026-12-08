@@ -86,6 +86,7 @@ fn effective(
                 })?;
             validate_policy_source(&files.system, false)?;
             if let Some(rules) = &files.rules {
+                let rules = std::str::from_utf8(rules).map_err(|_| "policy_invalid")?;
                 validate_policy_source(rules, true)?;
             }
             files.compile().map_err(|_| "policy_invalid")?

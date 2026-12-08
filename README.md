@@ -232,9 +232,17 @@ environment.
 
 Run `signet-eval validate` with the pin set to record the signature result.
 `signet-eval validate --signature-status` also reports an unset pin as inactive.
-A missing or invalid signature, a malformed pin, or changed file bytes trigger
-a warning and the compiled safe defaults during evaluation. A configured vault
-requires its HMAC checks to pass as well. Re-sign after editing either file.
+A missing or unparseable `policy.yaml`, a malformed pin, or a missing or invalid
+signature triggers a warning and the compiled safe defaults during evaluation.
+If `rules.yaml` verifies but fails to parse, Signet warns and uses the verified
+system policy alone. A configured vault requires its HMAC checks to pass as
+well. Re-sign after editing either file.
+
+Signatures cover the YAML files. The `disabled` and `pause_until` state files
+under `SIGNET_DIR` remain outside signature coverage. An older signed file and
+its matching `.sig` can be replayed while the same public key is pinned. To
+revoke an older policy, rotate the key, re-sign the current files, and update
+the pin.
 
 ## ENSURE check context
 

@@ -175,9 +175,9 @@ struct VaultMeta {
 // === Policy Integrity ===
 
 /// Compute HMAC of a policy file's contents using the session key.
-pub fn policy_hmac(session_key: &[u8; KEY_LEN], policy_content: &str) -> String {
+pub fn policy_hmac(session_key: &[u8; KEY_LEN], policy_content: impl AsRef<[u8]>) -> String {
     let mut mac = <HmacSha256 as Mac>::new_from_slice(session_key).unwrap();
-    mac.update(policy_content.as_bytes());
+    mac.update(policy_content.as_ref());
     B64.encode(mac.finalize().into_bytes())
 }
 
@@ -197,7 +197,7 @@ pub fn verify_policy_integrity(session_key: &[u8; KEY_LEN], policy_path: &std::p
 pub(crate) fn verify_policy_hmac(
     session_key: &[u8; KEY_LEN],
     policy_path: &std::path::Path,
-    policy_content: &str,
+    policy_content: impl AsRef<[u8]>,
 ) -> bool {
     let hmac_path = policy_path.with_extension("hmac");
     let expected = match std::fs::read_to_string(&hmac_path) {
