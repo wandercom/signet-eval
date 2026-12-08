@@ -13,8 +13,8 @@
 //! caused by that mutation.
 //!
 //! Signatures come from `sign-policy`. The pinned key is the
-//! `SIGNET_POLICY_PUBKEY=` line. The signing seed is a throwaway 32-byte value
-//! generated in the test, never a fixture.
+//! `SIGNET_POLICY_PUBKEY=` line. The signing seed is a fixed throwaway test
+//! seed, never a fixture.
 //!
 //! `validate` reports whether signature checking is active by the words
 //! "active", "passed", and "failed", plus its exit code. Task admission
@@ -356,6 +356,79 @@ fn malformed_signing_key_writes_no_signature() {
     assert_no_sig_files(dir.path());
 }
 
+/// Falsifier: sign-policy signs a policy.yaml that is not a valid policy and
+/// leaves a .sig behind.
+#[test]
+fn sign_policy_refuses_invalid_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    // A bare rule list is not a PolicyConfig, so it is not a valid policy.yaml.
+    std::fs::write(&policy, CANARY_RULES).unwrap();
+    let key_path = dir.path().join("throwaway.seed");
+    std::fs::write(&key_path, format!("{}\n", throwaway_seed_hex())).unwrap();
+    let output = isolated(dir.path())
+        .args([
+            "--policy-path",
+            policy.to_str().unwrap(),
+            "--rules-path",
+            dir.path().join("rules.yaml").to_str().unwrap(),
+            "sign-policy",
+            "--key",
+            key_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to start signet-eval");
+    assert_ne!(
+        output.status.code().unwrap_or(-1),
+        0,
+        "invalid policy.yaml was signed"
+    );
+    assert_no_sig_files(dir.path());
+}
+
+/// Falsifier: a signed rules.yaml that does not parse drops the signed
+/// policy.yaml rules, so the canary is allowed.
+#[test]
+fn unparseable_signed_rules_keep_policy_canary() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("policy.yaml"), CANARY_POLICY).unwrap();
+    std::fs::write(dir.path().join("rules.yaml"), "[not: valid: rules").unwrap();
+    let pubkey = sign_policy(dir.path());
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_canary_denied(&stdout, &stderr, code, "unparseable signed rules.yaml");
+}
+
+/// Falsifier: the signature file is mode 0600 even though the policy is 0644,
+/// so other users who can read the policy cannot read the signature.
+#[cfg(unix)]
+#[test]
+fn signature_is_readable_by_others_when_policy_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(&policy, CANARY_POLICY).unwrap();
+    let mut permissions = std::fs::metadata(&policy).unwrap().permissions();
+    permissions.set_mode(0o644);
+    std::fs::set_permissions(&policy, permissions).unwrap();
+    let _pubkey = sign_policy(dir.path());
+    let policy_mode = std::fs::metadata(&policy).unwrap().permissions().mode() & 0o777;
+    assert_eq!(policy_mode, 0o644, "policy mode changed to {policy_mode:o}");
+    let sig_mode = std::fs::metadata(signature_path(&policy))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_ne!(
+        sig_mode, 0o600,
+        "signature mode is 0600 while policy.yaml is 0644"
+    );
+    assert_ne!(
+        sig_mode & 0o004,
+        0,
+        "signature mode {sig_mode:o} is not readable by others"
+    );
+}
+
 fn assert_no_sig_files(dir: &Path) {
     let mut pending = vec![dir.to_path_buf()];
     while let Some(path) = pending.pop() {
@@ -367,7 +440,7 @@ fn assert_no_sig_files(dir: &Path) {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 assert!(
                     !name.ends_with(".sig"),
-                    "malformed key wrote {}",
+                    "wrote a signature at {}",
                     path.display()
                 );
             }
