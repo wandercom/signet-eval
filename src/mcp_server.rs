@@ -761,9 +761,13 @@ fn handle_test(args: &serde_json::Map<String, Value>) -> String {
 
     let policy_path = policy_path();
     let rules_path = rules_path();
-    let policy = crate::policy_signature::load_for_decision(&policy_path, &rules_path, None)
-        .unwrap_or_else(|| crate::policy::load_merged_policy(&policy_path, &rules_path));
     let v = vault::try_load_vault();
+    let policy = crate::policy_signature::load_for_decision(
+        &policy_path,
+        &rules_path,
+        v.as_ref().map(vault::Vault::session_key),
+    )
+    .unwrap_or_else(|| crate::policy::load_merged_policy(&policy_path, &rules_path));
     let call = crate::policy::ToolCall {
         tool_name: tool_name.to_string(),
         parameters: tool_input,

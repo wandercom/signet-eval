@@ -105,7 +105,7 @@ impl ServerHandler for ProxyServer {
             let signed_policy = crate::policy_signature::load_for_decision(
                 &self.policy_path,
                 &self.rules_path,
-                None,
+                self.vault.as_ref().map(Vault::session_key),
             );
             let current_policy = if let Some(policy) = signed_policy {
                 policy

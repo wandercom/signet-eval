@@ -1,5 +1,6 @@
 //! Versioned, operation-scoped admission. An allow receipt records intent, not execution.
-use crate::{hook, policy, policy_signature, redaction, vault};
+use crate::policy_signature::{self, VerificationError};
+use crate::{hook, policy, redaction, vault};
 use clap::Subcommand;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
@@ -76,13 +77,22 @@ fn effective(
             let files = verified
                 .and_then(|files| {
                     if let Some(key) = signing_key.as_ref() {
-                        files.verify_hmac(policy_path, rules_path, Some(key))?;
+                        files
+                            .verify_hmac(policy_path, rules_path, Some(key))
+                            .map_err(|error| VerificationError::IntegrityFailure(error.into()))?;
                     }
                     Ok(files)
                 })
                 .map_err(|error| {
-                    eprintln!("WARNING: Policy signature/integrity check failed ({error}).");
-                    "policy_integrity_failed"
+                    eprintln!(
+                        "WARNING: Policy signature/integrity check failed ({}).",
+                        error.message()
+                    );
+                    match error {
+                        VerificationError::InvalidPin => "policy_pin_invalid",
+                        VerificationError::UnreadablePolicy(_) => "policy_unreadable",
+                        VerificationError::IntegrityFailure(_) => "policy_integrity_failed",
+                    }
                 })?;
             validate_policy_source(&files.system, false)?;
             if let Some(rules) = &files.rules {

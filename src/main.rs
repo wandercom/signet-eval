@@ -186,6 +186,12 @@ fn secret_mask_status() -> String {
     }
 }
 
+fn print_policy_resign_notice() {
+    if std::env::var_os(policy_signature::PUBKEY_ENV).is_some() {
+        println!("Run sign-policy to sign the updated policy.");
+    }
+}
+
 fn run() -> i32 {
     let cli = Cli::parse();
     let policy_path = expand_home(&cli.policy_path);
@@ -280,6 +286,7 @@ fn run() -> i32 {
             } else {
                 println!("User rules preserved at {}", rules_path.display());
             }
+            print_policy_resign_notice();
             0
         }
         Some(Command::Setup) => {
@@ -483,9 +490,13 @@ fn run() -> i32 {
                     std::process::exit(1);
                 }
             };
-            let compiled = policy_signature::load_for_decision(&policy_path, &rules_path, None)
-                .unwrap_or_else(|| policy::load_merged_policy(&policy_path, &rules_path));
             let v = vault::try_load_vault();
+            let compiled = policy_signature::load_for_decision(
+                &policy_path,
+                &rules_path,
+                v.as_ref().map(vault::Vault::session_key),
+            )
+            .unwrap_or_else(|| policy::load_merged_policy(&policy_path, &rules_path));
             let mut call = match hook::parse_tool_call_input(input.clone(), adapter) {
                 Ok(call) => call,
                 Err(e) => {
@@ -571,6 +582,7 @@ fn run() -> i32 {
                         }
                     }
                 }
+                print_policy_resign_notice();
                 if ok {
                     0
                 } else {
@@ -579,6 +591,7 @@ fn run() -> i32 {
             }
             None => {
                 eprintln!("Vault not set up or locked (needed for signing key).");
+                print_policy_resign_notice();
                 1
             }
         },
@@ -634,7 +647,7 @@ fn run() -> i32 {
                 }
                 Some(Err(error)) => {
                     println!("Policy signature verification: active (failed)");
-                    policy_signature::warn(&error);
+                    policy_signature::warn(error.message());
                     return 1;
                 }
                 None => {
@@ -666,9 +679,7 @@ fn run() -> i32 {
                                 match std::fs::write(&policy_path, &yaml) {
                                     Ok(_) => {
                                         println!("Policy written to {}", policy_path.display());
-                                        if verified.is_some() {
-                                            println!("Run sign-policy to sign the updated policy.");
-                                        }
+                                        print_policy_resign_notice();
                                         if let Some(v) = vault::try_load_vault() {
                                             match vault::sign_policy(v.session_key(), &policy_path)
                                             {

@@ -209,8 +209,27 @@ impl VerifiedPolicy {
     }
 }
 
+pub enum VerificationError {
+    InvalidPin,
+    UnreadablePolicy(&'static str),
+    IntegrityFailure(String),
+}
+
+impl VerificationError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::InvalidPin => "Malformed SIGNET_POLICY_PUBKEY",
+            Self::UnreadablePolicy(message) => message,
+            Self::IntegrityFailure(message) => message,
+        }
+    }
+}
+
 /// An absent pin selects legacy loading. Every other value requires verification.
-pub fn verify(policy_path: &Path, rules_path: &Path) -> Option<Result<VerifiedPolicy, String>> {
+pub fn verify(
+    policy_path: &Path,
+    rules_path: &Path,
+) -> Option<Result<VerifiedPolicy, VerificationError>> {
     let pin = std::env::var_os(PUBKEY_ENV)?;
     Some((|| {
         let key = pin
@@ -218,13 +237,18 @@ pub fn verify(policy_path: &Path, rules_path: &Path) -> Option<Result<VerifiedPo
             .and_then(|hex| decode_hex::<32>(hex.as_bytes()))
             .and_then(|bytes| VerifyingKey::from_bytes(&bytes).ok())
             .filter(|key| !key.is_weak())
-            .ok_or("Malformed SIGNET_POLICY_PUBKEY")?;
-        let system = fs::read(policy_path).map_err(|_| "Cannot read policy file")?;
-        verify_file(&key, policy_path, "policy", &system)?;
-        let system = String::from_utf8(system).map_err(|_| "Policy file is not UTF-8")?;
-        let rules = read_rules(rules_path).map_err(|_| "Cannot read rules file")?;
+            .ok_or(VerificationError::InvalidPin)?;
+        let system = fs::read(policy_path)
+            .map_err(|_| VerificationError::UnreadablePolicy("Cannot read policy file"))?;
+        verify_file(&key, policy_path, "policy", &system)
+            .map_err(VerificationError::IntegrityFailure)?;
+        let system = String::from_utf8(system)
+            .map_err(|_| VerificationError::UnreadablePolicy("Policy file is not UTF-8"))?;
+        let rules = read_rules(rules_path)
+            .map_err(|_| VerificationError::IntegrityFailure("Cannot read rules file".into()))?;
         if let Some(bytes) = &rules {
-            verify_file(&key, rules_path, "rules", bytes)?;
+            verify_file(&key, rules_path, "rules", bytes)
+                .map_err(VerificationError::IntegrityFailure)?;
         }
         Ok(VerifiedPolicy { system, rules })
     })())
@@ -245,12 +269,14 @@ pub fn load_for_decision(
     session_key: Option<&[u8; 32]>,
 ) -> Option<policy::CompiledPolicy> {
     verify(policy_path, rules_path).map(|result| {
-        result
-            .and_then(|files| {
-                let key = session_key.copied().or_else(vault::cached_session_key);
-                files.verify_hmac(policy_path, rules_path, key.as_ref())?;
-                Ok(files.compile()?)
-            })
-            .unwrap_or_else(|error| fallback(&error))
+        let files = match result {
+            Ok(files) => files,
+            Err(error) => return fallback(error.message()),
+        };
+        let key = session_key.copied().or_else(vault::cached_session_key);
+        files
+            .verify_hmac(policy_path, rules_path, key.as_ref())
+            .and_then(|()| files.compile())
+            .unwrap_or_else(fallback)
     })
 }
