@@ -295,7 +295,7 @@ fn handle_tool(name: &str, args: &serde_json::Map<String, Value>) -> String {
         "signet_condition_help" => handle_condition_help(),
         "signet_reorder_rule" => handle_reorder_rule(args),
         "signet_edit_rule" => handle_edit_rule(args),
-        "signet_sign_policy" => handle_sign_policy(),
+        "signet_sign_policy" => with_resign_notice(handle_sign_policy()),
         "signet_reset_session" => handle_reset_session(),
         "signet_use_credential" => handle_use_credential(args),
         "signet_preflight_submit" => handle_preflight_submit(args),
@@ -306,6 +306,15 @@ fn handle_tool(name: &str, args: &serde_json::Map<String, Value>) -> String {
         _ => format!("Unknown tool: {name}"),
     };
     crate::secret_mask::mask(&result)
+}
+
+fn with_resign_notice(mut result: String) -> String {
+    if std::env::var_os(crate::policy_signature::PUBKEY_ENV).is_some() {
+        result.push_str(
+            "\nThe policy must be re-signed with `signet-eval sign-policy` on the signing machine.",
+        );
+    }
+    result
 }
 
 fn handle_list_rules() -> String {
@@ -487,7 +496,9 @@ fn handle_add_rule(args: &serde_json::Map<String, Value>) -> String {
     });
     save_rules(&user_rules);
     auto_sign();
-    format!("Added rule '{name}' ({action:?}) to user rules: {reason}")
+    with_resign_notice(format!(
+        "Added rule '{name}' ({action:?}) to user rules: {reason}"
+    ))
 }
 
 fn handle_remove_rule(args: &serde_json::Map<String, Value>) -> String {
@@ -513,7 +524,7 @@ fn handle_remove_rule(args: &serde_json::Map<String, Value>) -> String {
     }
     save_rules(&user_rules);
     auto_sign();
-    format!("Removed rule '{name}' from user rules.")
+    with_resign_notice(format!("Removed rule '{name}' from user rules."))
 }
 
 fn handle_set_limit(args: &serde_json::Map<String, Value>) -> String {
@@ -554,7 +565,7 @@ fn handle_set_limit(args: &serde_json::Map<String, Value>) -> String {
     });
     save_policy(&config);
     auto_sign();
-    format!("Set ${max_amount:.0}/{per} limit on {category}.")
+    with_resign_notice(format!("Set ${max_amount:.0}/{per} limit on {category}."))
 }
 
 fn handle_status() -> String {
@@ -748,8 +759,15 @@ fn handle_test(args: &serde_json::Map<String, Value>) -> String {
         .cloned()
         .unwrap_or(serde_json::Value::Object(Default::default()));
 
-    let policy = crate::policy::load_merged_policy(&policy_path(), &rules_path());
+    let policy_path = policy_path();
+    let rules_path = rules_path();
     let v = vault::try_load_vault();
+    let policy = crate::policy_signature::load_for_decision(
+        &policy_path,
+        &rules_path,
+        v.as_ref().map(vault::Vault::session_key),
+    )
+    .unwrap_or_else(|| crate::policy::load_merged_policy(&policy_path, &rules_path));
     let call = crate::policy::ToolCall {
         tool_name: tool_name.to_string(),
         parameters: tool_input,
@@ -803,10 +821,10 @@ fn handle_reorder_rule(args: &serde_json::Map<String, Value>) -> String {
             user_rules.insert(new_idx, rule);
             save_rules(&user_rules);
             auto_sign();
-            format!(
+            with_resign_notice(format!(
                 "Moved user rule '{name}' to position {} (within user rules).",
                 new_idx + 1
-            )
+            ))
         }
     }
 }
@@ -917,7 +935,10 @@ fn handle_edit_rule(args: &serde_json::Map<String, Value>) -> String {
             }
             save_rules(&user_rules);
             auto_sign();
-            format!("Updated user rule '{name}': changed {}", changes.join(", "))
+            with_resign_notice(format!(
+                "Updated user rule '{name}': changed {}",
+                changes.join(", ")
+            ))
         }
     }
 }

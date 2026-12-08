@@ -1,0 +1,724 @@
+//! Headless policy signatures, observed through hook decisions.
+//!
+//! Oracle (task contract, direct): with `SIGNET_POLICY_PUBKEY` unset, an unsigned
+//! custom rule decides and stderr has no WARNING. With the variable set, the hook
+//! applies a file only when its detached signature verifies. A missing, wrong, or
+//! replayed signature, a tampered file, or an empty or malformed pin falls back to
+//! compiled defaults (the canary deny is absent) and stderr contains WARNING.
+//! Hook mode still exits 0 so the host does not fail open.
+//!
+//! The canary command is allowed by compiled defaults and denied only by the
+//! custom rule. Tamper, missing-signature, replay, and bad-pin tests deny the
+//! canary on the same files before the mutation, so an allow afterwards is
+//! caused by that mutation.
+//!
+//! Signatures come from `sign-policy`. The pinned key is the
+//! `SIGNET_POLICY_PUBKEY=` line. The signing seed is a fixed throwaway test
+//! seed, never a fixture.
+//!
+//! `validate` reports whether signature checking is active by the words
+//! "active", "passed", and "failed", plus its exit code. Task admission
+//! (`integration describe` / `integration adjudicate`) denies a signed
+//! TaskCreate rule, and a missing or tampered signature stays deny: describe
+//! is not active and task enforcement is not ready.
+
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::Value;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const CANARY_TOKEN: &str = "factory-canary-headless-7f3a";
+
+const CANARY_POLICY: &str = r#"version: 1
+default_action: ALLOW
+rules:
+  - name: headless_canary_deny
+    tool_pattern: "^Bash$"
+    conditions:
+      - "contains(parameters, 'factory-canary-headless-7f3a')"
+    action: DENY
+    reason: canary
+"#;
+
+const PERMISSIVE_POLICY: &str = r#"version: 1
+default_action: ALLOW
+rules: []
+"#;
+
+const CANARY_RULES: &str = r#"- name: headless_canary_deny
+  tool_pattern: "^Bash$"
+  conditions:
+    - "contains(parameters, 'factory-canary-headless-7f3a')"
+  action: DENY
+  reason: canary
+"#;
+
+const TASK_CREATE_DENY: &str = r#"- name: deny_task_create
+  tool_pattern: "^TaskCreate$"
+  conditions:
+    - "true"
+  action: DENY
+  reason: canary
+"#;
+
+fn throwaway_seed_hex() -> String {
+    (0u8..32).map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn throwaway_seed_bytes() -> [u8; 32] {
+    let hex = throwaway_seed_hex();
+    let mut seed = [0u8; 32];
+    for (index, byte) in seed.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap();
+    }
+    seed
+}
+
+/// Detached rules signature from the documented message:
+/// `b"signet-policy-sig-v1\0" + b"rules" + b"\0" + file_bytes`.
+fn rules_signature_hex(file_bytes: &[u8]) -> String {
+    let mut message = b"signet-policy-sig-v1\0rules\0".to_vec();
+    message.extend_from_slice(file_bytes);
+    let signature = SigningKey::from_bytes(&throwaway_seed_bytes()).sign(&message);
+    signature
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn canary_input() -> String {
+    serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": {"command": format!("echo {CANARY_TOKEN}")}
+    })
+    .to_string()
+}
+
+fn signature_path(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.sig", path.display()))
+}
+
+fn isolated(dir: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_signet-eval"));
+    cmd.current_dir(dir)
+        .env("HOME", dir)
+        .env("SIGNET_DIR", dir.join("state"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
+        .env_remove("SIGNET_POLICY_PUBKEY");
+    cmd
+}
+
+fn sign_policy(dir: &Path) -> String {
+    let key_path = dir.join("throwaway.seed");
+    std::fs::write(&key_path, format!("{}\n", throwaway_seed_hex())).unwrap();
+    let policy = dir.join("policy.yaml");
+    let rules = dir.join("rules.yaml");
+    let output = isolated(dir)
+        .args([
+            "--policy-path",
+            policy.to_str().unwrap(),
+            "--rules-path",
+            rules.to_str().unwrap(),
+            "sign-policy",
+            "--key",
+            key_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to start signet-eval");
+    std::fs::remove_file(&key_path).unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code().unwrap_or(-1),
+        0,
+        "sign-policy failed: {stderr}"
+    );
+    let pubkey = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("SIGNET_POLICY_PUBKEY="))
+        .unwrap_or_else(|| panic!("missing SIGNET_POLICY_PUBKEY line: {stdout}"))
+        .trim()
+        .to_string();
+    assert!(
+        pubkey.len() == 64 && pubkey.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "SIGNET_POLICY_PUBKEY line is not a 32-byte hex key"
+    );
+    assert!(
+        signature_path(&policy).is_file(),
+        "sign-policy wrote no policy.yaml.sig"
+    );
+    if rules.is_file() {
+        assert!(
+            signature_path(&rules).is_file(),
+            "rules.yaml is present but sign-policy wrote no rules.yaml.sig"
+        );
+    } else {
+        assert!(
+            !signature_path(&rules).exists(),
+            "sign-policy wrote rules.yaml.sig though rules.yaml is absent"
+        );
+    }
+    pubkey
+}
+
+fn hook(dir: &Path, pubkey: Option<&str>) -> (String, String, i32) {
+    let policy = dir.join("policy.yaml");
+    let rules = dir.join("rules.yaml");
+    let mut cmd = isolated(dir);
+    cmd.args([
+        "--policy-path",
+        policy.to_str().unwrap(),
+        "--rules-path",
+        rules.to_str().unwrap(),
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    if let Some(key) = pubkey {
+        cmd.env("SIGNET_POLICY_PUBKEY", key);
+    }
+    let mut child = cmd.spawn().expect("failed to start signet-eval");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(canary_input().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    (
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+        output.status.code().unwrap_or(-1),
+    )
+}
+
+fn decision(stdout: &str) -> String {
+    let value: Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|err| panic!("hook did not return JSON ({err}): {stdout}"));
+    value
+        .pointer("/hookSpecificOutput/permissionDecision")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("hook JSON has no permissionDecision: {stdout}"))
+        .to_string()
+}
+
+fn assert_canary_denied(stdout: &str, stderr: &str, code: i32, situation: &str) {
+    assert_eq!(code, 0, "{situation}: hook exit {code}, stderr: {stderr}");
+    assert_eq!(
+        decision(stdout),
+        "deny",
+        "{situation}: canary was not denied: {stdout}"
+    );
+}
+
+fn assert_fallback(stdout: &str, stderr: &str, code: i32, situation: &str) {
+    assert_eq!(code, 0, "{situation}: hook exit {code}, stderr: {stderr}");
+    assert_eq!(
+        decision(stdout),
+        "allow",
+        "{situation}: custom rule still applied: {stdout}"
+    );
+    assert!(
+        stderr.contains("WARNING"),
+        "{situation}: stderr missing WARNING: {stderr}"
+    );
+}
+
+/// Falsifier: a valid signature is ignored and the custom deny does not run.
+#[test]
+fn valid_signature_applies_custom_deny() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("policy.yaml"), CANARY_POLICY).unwrap();
+    let pubkey = sign_policy(dir.path());
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_canary_denied(&stdout, &stderr, code, "valid signature");
+}
+
+/// Falsifier: edited policy bytes still verify, so the tampered deny still runs.
+#[test]
+fn tampered_policy_falls_back_to_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(&policy, CANARY_POLICY).unwrap();
+    let pubkey = sign_policy(dir.path());
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_canary_denied(&stdout, &stderr, code, "before tamper");
+
+    // A trailing comment changes the signed bytes and leaves the deny in the file.
+    // Exact-byte verification must reject it. Using the edited file would still deny.
+    let mut tampered = std::fs::read(&policy).unwrap();
+    tampered.extend_from_slice(b"\n# tampered\n");
+    std::fs::write(&policy, tampered).unwrap();
+
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_fallback(&stdout, &stderr, code, "tampered policy.yaml");
+}
+
+/// Falsifier: a covered file with no .sig is still loaded.
+#[test]
+fn missing_signature_falls_back_to_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(&policy, CANARY_POLICY).unwrap();
+    let pubkey = sign_policy(dir.path());
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_canary_denied(&stdout, &stderr, code, "policy signature present");
+    std::fs::remove_file(signature_path(&policy)).unwrap();
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_fallback(&stdout, &stderr, code, "missing policy.yaml.sig");
+
+    // A present rules.yaml is covered too. Its deny must not apply without a .sig,
+    // even when policy.yaml itself still verifies.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("policy.yaml"), PERMISSIVE_POLICY).unwrap();
+    let rules = dir.path().join("rules.yaml");
+    std::fs::write(&rules, CANARY_RULES).unwrap();
+    let pubkey = sign_policy(dir.path());
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_canary_denied(&stdout, &stderr, code, "rules signature present");
+    std::fs::remove_file(signature_path(&rules)).unwrap();
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_fallback(&stdout, &stderr, code, "missing rules.yaml.sig");
+}
+
+/// Falsifier: the signature covers only the file bytes, so a rules.yaml signature
+/// verifies byte-identical policy.yaml content and the canary still denies.
+///
+/// Both files are the PolicyConfig document. rules.yaml accepts that form, so a
+/// matching signature pair loads the canary deny. After the rules signature
+/// replaces policy.yaml.sig, role binding must drop that rule.
+#[test]
+fn rules_signature_replayed_onto_identical_policy_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("policy.yaml"), CANARY_POLICY).unwrap();
+    std::fs::write(dir.path().join("rules.yaml"), CANARY_POLICY).unwrap();
+    let pubkey = sign_policy(dir.path());
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_canary_denied(
+        &stdout,
+        &stderr,
+        code,
+        "identical files, matching signatures",
+    );
+
+    let rules_sig = std::fs::read(signature_path(&dir.path().join("rules.yaml"))).unwrap();
+    std::fs::write(signature_path(&dir.path().join("policy.yaml")), rules_sig).unwrap();
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_fallback(
+        &stdout,
+        &stderr,
+        code,
+        "rules.yaml signature replayed onto policy.yaml",
+    );
+}
+
+/// Falsifier: an empty pin is treated as unset, or a non-key pin disables checking.
+#[test]
+fn malformed_or_empty_pubkey_falls_back_to_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("policy.yaml"), CANARY_POLICY).unwrap();
+    let pubkey = sign_policy(dir.path());
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_canary_denied(&stdout, &stderr, code, "well-formed pin");
+
+    let non_hex = "g".repeat(64);
+    for (label, pin) in [("empty", ""), ("non-hex of key length", non_hex.as_str())] {
+        let (stdout, stderr, code) = hook(dir.path(), Some(pin));
+        assert_fallback(&stdout, &stderr, code, label);
+    }
+}
+
+/// Falsifier: an unset pin verifies anyway and drops the unsigned custom rule,
+/// or it warns while still applying today's behavior.
+#[test]
+fn unset_pubkey_applies_unsigned_rule_without_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("policy.yaml"), CANARY_POLICY).unwrap();
+    let (stdout, stderr, code) = hook(dir.path(), None);
+    assert_canary_denied(&stdout, &stderr, code, "unset SIGNET_POLICY_PUBKEY");
+    assert!(!stderr.contains("WARNING"), "unset pin warned: {stderr}");
+}
+
+/// Falsifier: a malformed seed still exits 0 or leaves a .sig behind.
+#[test]
+fn malformed_signing_key_writes_no_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    let rules = dir.path().join("rules.yaml");
+    std::fs::write(&policy, CANARY_POLICY).unwrap();
+    std::fs::write(&rules, CANARY_RULES).unwrap();
+    let policy_before = std::fs::read(&policy).unwrap();
+    let rules_before = std::fs::read(&rules).unwrap();
+    let key_path = dir.path().join("throwaway.seed");
+    std::fs::write(&key_path, b"not-a-valid-ed25519-seed\n").unwrap();
+    let key_before = std::fs::read(&key_path).unwrap();
+
+    let output = isolated(dir.path())
+        .args([
+            "--policy-path",
+            policy.to_str().unwrap(),
+            "--rules-path",
+            rules.to_str().unwrap(),
+            "sign-policy",
+            "--key",
+            key_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to start signet-eval");
+
+    assert_ne!(
+        output.status.code().unwrap_or(-1),
+        0,
+        "malformed key exited 0"
+    );
+    assert_eq!(std::fs::read(&policy).unwrap(), policy_before);
+    assert_eq!(std::fs::read(&rules).unwrap(), rules_before);
+    assert_eq!(std::fs::read(&key_path).unwrap(), key_before);
+    assert_no_sig_files(dir.path());
+}
+
+/// Falsifier: sign-policy signs a policy.yaml that is not a valid policy and
+/// leaves a .sig behind.
+#[test]
+fn sign_policy_refuses_invalid_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    // A bare rule list is not a PolicyConfig, so it is not a valid policy.yaml.
+    std::fs::write(&policy, CANARY_RULES).unwrap();
+    let key_path = dir.path().join("throwaway.seed");
+    std::fs::write(&key_path, format!("{}\n", throwaway_seed_hex())).unwrap();
+    let output = isolated(dir.path())
+        .args([
+            "--policy-path",
+            policy.to_str().unwrap(),
+            "--rules-path",
+            dir.path().join("rules.yaml").to_str().unwrap(),
+            "sign-policy",
+            "--key",
+            key_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to start signet-eval");
+    assert_ne!(
+        output.status.code().unwrap_or(-1),
+        0,
+        "invalid policy.yaml was signed"
+    );
+    assert_no_sig_files(dir.path());
+}
+
+/// Falsifier: a signed rules.yaml that does not parse drops the signed
+/// policy.yaml rules, so the canary is allowed.
+///
+/// sign-policy refuses an unparseable rules file, so this signature is produced
+/// from the documented ed25519 message with the same throwaway seed. policy.yaml
+/// is signed by sign-policy while rules.yaml is still absent.
+#[test]
+fn unparseable_signed_rules_keep_policy_canary() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("policy.yaml"), CANARY_POLICY).unwrap();
+    let pubkey = sign_policy(dir.path());
+    let rules = dir.path().join("rules.yaml");
+    std::fs::write(&rules, "[not: valid: rules").unwrap();
+    let signature = rules_signature_hex(&std::fs::read(&rules).unwrap());
+    assert_eq!(
+        signature.len(),
+        128,
+        "rules signature is not 128 hex characters"
+    );
+    std::fs::write(signature_path(&rules), format!("{signature}\n")).unwrap();
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_canary_denied(&stdout, &stderr, code, "unparseable signed rules.yaml");
+}
+
+/// Falsifier: the signature file is mode 0600 even though the policy is 0644,
+/// so other users who can read the policy cannot read the signature.
+#[cfg(unix)]
+#[test]
+fn signature_is_readable_by_others_when_policy_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(&policy, CANARY_POLICY).unwrap();
+    let mut permissions = std::fs::metadata(&policy).unwrap().permissions();
+    permissions.set_mode(0o644);
+    std::fs::set_permissions(&policy, permissions).unwrap();
+    let _pubkey = sign_policy(dir.path());
+    let policy_mode = std::fs::metadata(&policy).unwrap().permissions().mode() & 0o777;
+    assert_eq!(policy_mode, 0o644, "policy mode changed to {policy_mode:o}");
+    let sig_mode = std::fs::metadata(signature_path(&policy))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_ne!(
+        sig_mode, 0o600,
+        "signature mode is 0600 while policy.yaml is 0644"
+    );
+    assert_ne!(
+        sig_mode & 0o004,
+        0,
+        "signature mode {sig_mode:o} is not readable by others"
+    );
+}
+
+fn assert_no_sig_files(dir: &Path) {
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        for entry in std::fs::read_dir(&path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                assert!(
+                    !name.ends_with(".sig"),
+                    "wrote a signature at {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+fn output_has_word(output: &str, word: &str) -> bool {
+    output
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| token == word)
+}
+
+fn validate(dir: &Path, pubkey: Option<&str>) -> (String, String, i32) {
+    let policy = dir.join("policy.yaml");
+    let rules = dir.join("rules.yaml");
+    let mut cmd = isolated(dir);
+    if let Some(key) = pubkey {
+        cmd.env("SIGNET_POLICY_PUBKEY", key);
+    }
+    let output = cmd
+        .args([
+            "--policy-path",
+            policy.to_str().unwrap(),
+            "--rules-path",
+            rules.to_str().unwrap(),
+            "validate",
+        ])
+        .output()
+        .expect("failed to start signet-eval");
+    (
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+        output.status.code().unwrap_or(-1),
+    )
+}
+
+fn integration(dir: &Path, action: &str, input: &Value, pubkey: Option<&str>) -> Value {
+    let policy = dir.join("policy.yaml");
+    let rules = dir.join("rules.yaml");
+    let mut cmd = isolated(dir);
+    if let Some(key) = pubkey {
+        cmd.env("SIGNET_POLICY_PUBKEY", key);
+    }
+    let mut child = cmd
+        .args([
+            "--policy-path",
+            policy.to_str().unwrap(),
+            "--rules-path",
+            rules.to_str().unwrap(),
+            "integration",
+            action,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to start signet-eval");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|_| panic!("invalid integration response: {stderr} {stdout}"))
+}
+
+fn admission_scope(dir: &Path) -> Value {
+    serde_json::json!({
+        "project_path": dir.to_str().unwrap(),
+        "session_id": "session-1",
+        "agent": "agent-1"
+    })
+}
+
+fn admission_request(dir: &Path, id: &str, state: &Value) -> Value {
+    let scoped = admission_scope(dir);
+    let source = serde_json::json!({"subject": "durable followup"});
+    serde_json::json!({
+        "protocol_version": 1,
+        "operation_id": id,
+        "session_id": "session-1",
+        "project_path": dir.to_str().unwrap(),
+        "agent": "agent-1",
+        "policy_revision": state["policy_revision"],
+        "source_tool": "TaskCreate",
+        "source_input": source,
+        "target_tool": "kindex.task.create",
+        "input": {
+            "operation": "create",
+            "args": {"title": "durable followup"},
+            "scope": scoped,
+            "source_input": source
+        }
+    })
+}
+
+fn write_task_deny(dir: &Path) {
+    std::fs::write(dir.join("policy.yaml"), PERMISSIVE_POLICY).unwrap();
+    std::fs::write(dir.join("rules.yaml"), TASK_CREATE_DENY).unwrap();
+}
+
+/// Falsifier: validate hides whether signature checking is active, or a bad
+/// signature still exits 0.
+#[test]
+fn validate_reports_signature_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(&policy, CANARY_POLICY).unwrap();
+
+    let (stdout, stderr, code) = validate(dir.path(), None);
+    assert_eq!(
+        code, 0,
+        "unset pin: validate exit {code}, stdout: {stdout}, stderr: {stderr}"
+    );
+
+    let pubkey = sign_policy(dir.path());
+    let (stdout, stderr, code) = validate(dir.path(), Some(&pubkey));
+    let output = format!("{stdout}{stderr}");
+    assert_eq!(code, 0, "valid signature: validate exit {code}: {output}");
+    assert!(
+        output_has_word(&output, "active"),
+        "valid signature did not report active: {output}"
+    );
+    assert!(
+        output_has_word(&output, "passed"),
+        "valid signature did not report passed: {output}"
+    );
+
+    std::fs::remove_file(signature_path(&policy)).unwrap();
+    let (stdout, stderr, code) = validate(dir.path(), Some(&pubkey));
+    let output = format!("{stdout}{stderr}");
+    assert_ne!(code, 0, "missing .sig: validate exited 0: {output}");
+    assert!(
+        output_has_word(&output, "active"),
+        "missing .sig did not report active: {output}"
+    );
+    assert!(
+        output_has_word(&output, "failed"),
+        "missing .sig did not report failed: {output}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(&policy, CANARY_POLICY).unwrap();
+    let pubkey = sign_policy(dir.path());
+    let mut tampered = std::fs::read(&policy).unwrap();
+    tampered.extend_from_slice(b"\n# tampered\n");
+    std::fs::write(&policy, tampered).unwrap();
+    let (stdout, stderr, code) = validate(dir.path(), Some(&pubkey));
+    let output = format!("{stdout}{stderr}");
+    assert_ne!(code, 0, "tampered policy: validate exited 0: {output}");
+    assert!(
+        output_has_word(&output, "active"),
+        "tampered policy did not report active: {output}"
+    );
+    assert!(
+        output_has_word(&output, "failed"),
+        "tampered policy did not report failed: {output}"
+    );
+}
+
+/// Falsifier: a signed user deny of TaskCreate is ignored and admission allows it.
+#[test]
+fn signed_rules_deny_task_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    write_task_deny(dir.path());
+    let pubkey = sign_policy(dir.path());
+    let state = integration(
+        dir.path(),
+        "describe",
+        &admission_scope(dir.path()),
+        Some(&pubkey),
+    );
+    assert_eq!(state["active"], true, "signed rules did not load: {state}");
+    let result = integration(
+        dir.path(),
+        "adjudicate",
+        &admission_request(dir.path(), "signed-task-deny", &state),
+        Some(&pubkey),
+    );
+    assert_eq!(result["decision"], "deny", "{result}");
+}
+
+/// Falsifier: a missing or tampered signature makes task admission allow.
+#[test]
+fn bad_signature_does_not_open_task_admission() {
+    for label in ["missing signature", "tampered signature"] {
+        let dir = tempfile::tempdir().unwrap();
+        write_task_deny(dir.path());
+        let pubkey = sign_policy(dir.path());
+        let state = integration(
+            dir.path(),
+            "describe",
+            &admission_scope(dir.path()),
+            Some(&pubkey),
+        );
+        assert_eq!(
+            state["active"], true,
+            "{label}: signed pair inactive: {state}"
+        );
+        let admitted = integration(
+            dir.path(),
+            "adjudicate",
+            &admission_request(dir.path(), "before-break", &state),
+            Some(&pubkey),
+        );
+        assert_eq!(admitted["decision"], "deny", "{label}: {admitted}");
+
+        if label == "missing signature" {
+            std::fs::remove_file(signature_path(&dir.path().join("rules.yaml"))).unwrap();
+        } else {
+            let sig = signature_path(&dir.path().join("rules.yaml"));
+            let mut bytes = std::fs::read(&sig).unwrap();
+            let digit = bytes
+                .iter_mut()
+                .find(|byte| byte.is_ascii_hexdigit())
+                .expect("signature file has no hex digit");
+            *digit = if *digit == b'a' { b'b' } else { b'a' };
+            std::fs::write(&sig, bytes).unwrap();
+        }
+
+        let state = integration(
+            dir.path(),
+            "describe",
+            &admission_scope(dir.path()),
+            Some(&pubkey),
+        );
+        assert_eq!(state["active"], false, "{label}: {state}");
+        assert_eq!(
+            state["capabilities"]["task_enforcement"]["ready"], false,
+            "{label}: {state}"
+        );
+        let result = integration(
+            dir.path(),
+            "adjudicate",
+            &admission_request(dir.path(), "after-break", &state),
+            Some(&pubkey),
+        );
+        assert_eq!(result["decision"], "deny", "{label}: {result}");
+    }
+}
