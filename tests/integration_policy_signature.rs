@@ -249,16 +249,14 @@ fn missing_signature_falls_back_to_defaults() {
 /// Falsifier: the signature covers only the file bytes, so a rules.yaml signature
 /// verifies byte-identical policy.yaml content and the canary still denies.
 ///
-/// Assumption (inferred): the shared bytes are the user-rules sequence, the schema
-/// a user deny already loads. A policy.yaml of that shape is not a policy document;
-/// a rejected system file falls back to compiled defaults while user rules still
-/// apply, so the canary denies while both signatures are valid. After the rules
-/// signature replaces policy.yaml.sig, role binding must drop that rule.
+/// Both files are the PolicyConfig document. rules.yaml accepts that form, so a
+/// matching signature pair loads the canary deny. After the rules signature
+/// replaces policy.yaml.sig, role binding must drop that rule.
 #[test]
 fn rules_signature_replayed_onto_identical_policy_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("policy.yaml"), CANARY_RULES).unwrap();
-    std::fs::write(dir.path().join("rules.yaml"), CANARY_RULES).unwrap();
+    std::fs::write(dir.path().join("policy.yaml"), CANARY_POLICY).unwrap();
+    std::fs::write(dir.path().join("rules.yaml"), CANARY_POLICY).unwrap();
     let pubkey = sign_policy(dir.path());
     let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
     assert_canary_denied(
