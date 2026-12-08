@@ -22,6 +22,7 @@
 //! TaskCreate rule, and a missing or tampered signature stays deny: describe
 //! is not active and task enforcement is not ready.
 
+use ed25519_dalek::{Signer, SigningKey};
 use serde_json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -63,6 +64,28 @@ const TASK_CREATE_DENY: &str = r#"- name: deny_task_create
 
 fn throwaway_seed_hex() -> String {
     (0u8..32).map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn throwaway_seed_bytes() -> [u8; 32] {
+    let hex = throwaway_seed_hex();
+    let mut seed = [0u8; 32];
+    for (index, byte) in seed.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap();
+    }
+    seed
+}
+
+/// Detached rules signature from the documented message:
+/// `b"signet-policy-sig-v1\0" + b"rules" + b"\0" + file_bytes`.
+fn rules_signature_hex(file_bytes: &[u8]) -> String {
+    let mut message = b"signet-policy-sig-v1\0rules\0".to_vec();
+    message.extend_from_slice(file_bytes);
+    let signature = SigningKey::from_bytes(&throwaway_seed_bytes()).sign(&message);
+    signature
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn canary_input() -> String {
@@ -388,12 +411,24 @@ fn sign_policy_refuses_invalid_policy() {
 
 /// Falsifier: a signed rules.yaml that does not parse drops the signed
 /// policy.yaml rules, so the canary is allowed.
+///
+/// sign-policy refuses an unparseable rules file, so this signature is produced
+/// from the documented ed25519 message with the same throwaway seed. policy.yaml
+/// is signed by sign-policy while rules.yaml is still absent.
 #[test]
 fn unparseable_signed_rules_keep_policy_canary() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("policy.yaml"), CANARY_POLICY).unwrap();
-    std::fs::write(dir.path().join("rules.yaml"), "[not: valid: rules").unwrap();
     let pubkey = sign_policy(dir.path());
+    let rules = dir.path().join("rules.yaml");
+    std::fs::write(&rules, "[not: valid: rules").unwrap();
+    let signature = rules_signature_hex(&std::fs::read(&rules).unwrap());
+    assert_eq!(
+        signature.len(),
+        128,
+        "rules signature is not 128 hex characters"
+    );
+    std::fs::write(signature_path(&rules), format!("{signature}\n")).unwrap();
     let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
     assert_canary_denied(&stdout, &stderr, code, "unparseable signed rules.yaml");
 }
