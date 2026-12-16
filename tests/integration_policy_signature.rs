@@ -76,8 +76,6 @@ fn throwaway_seed_bytes() -> [u8; 32] {
     seed
 }
 
-/// Detached rules signature from the documented message:
-/// `b"signet-policy-sig-v1\0" + b"rules" + b"\0" + file_bytes`.
 /// Detached signature from the documented message:
 /// `b"signet-policy-sig-v2\0" + role + b"\0" + sha256(policy.yaml) + sha256(rules.yaml or empty)`.
 fn signature_hex(role: &str, policy: &[u8], rules: &[u8]) -> String {
@@ -512,6 +510,53 @@ fn sign_policy_refuses_invalid_policy() {
         "invalid policy.yaml was signed"
     );
     assert_no_sig_files(dir.path());
+}
+
+/// Falsifier: sign-policy publishes a sidecar over the seed (destroying it), or signs
+/// one file in both roles (unverifiable).
+#[test]
+fn sign_policy_refuses_colliding_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    let rules = dir.path().join("rules.yaml");
+    std::fs::write(&policy, CANARY_POLICY).unwrap();
+    std::fs::write(&rules, CANARY_RULES).unwrap();
+    let seed = format!("{}\n", throwaway_seed_hex());
+    let rules_sig = signature_path(&rules);
+    for (label, rules_arg, key_path) in [
+        ("key is the rules sidecar", &rules, &rules_sig),
+        (
+            "policy and rules are one file",
+            &policy,
+            &dir.path().join("throwaway.seed"),
+        ),
+    ] {
+        std::fs::write(key_path, &seed).unwrap();
+        let output = isolated(dir.path())
+            .args([
+                "--policy-path",
+                policy.to_str().unwrap(),
+                "--rules-path",
+                rules_arg.to_str().unwrap(),
+                "sign-policy",
+                "--key",
+                key_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to start signet-eval");
+        assert_ne!(
+            output.status.code().unwrap_or(-1),
+            0,
+            "{label}: signed anyway"
+        );
+        assert_eq!(
+            std::fs::read_to_string(key_path).unwrap(),
+            seed,
+            "{label}: seed overwritten"
+        );
+        std::fs::remove_file(key_path).unwrap();
+        assert_no_sig_files(dir.path());
+    }
 }
 
 /// Falsifier: a signed rules.yaml that does not parse drops the signed

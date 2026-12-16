@@ -138,7 +138,35 @@ fn validate_for_signing(system: &[u8], rules: Option<&[u8]>) -> Result<(), &'sta
     Ok(())
 }
 
+/// The file a path names, resolved through its directory (the file itself may not exist yet, as a sidecar).
+fn resolved(path: &Path) -> std::path::PathBuf {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    match (fs::canonicalize(parent), path.file_name()) {
+        (Ok(dir), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
 pub fn sign(key_path: &Path, policy_path: &Path, rules_path: &Path) -> Result<String, String> {
+    // Publishing a sidecar over the seed or a YAML file would destroy it, and one file in both roles can't verify
+    let (key, policy, rules) = (
+        resolved(key_path),
+        resolved(policy_path),
+        resolved(rules_path),
+    );
+    if policy == rules {
+        return Err("Policy and rules paths name the same file".into());
+    }
+    let sidecars = [
+        resolved(&signature_path(policy_path)),
+        resolved(&signature_path(rules_path)),
+    ];
+    if [&policy, &rules, &sidecars[0], &sidecars[1]].contains(&&key) {
+        return Err("The private key file is also a policy, rules or signature path".into());
+    }
     let seed = read_hex::<32>(key_path, true)
         .map_err(|err| format!("Cannot read Ed25519 private key file: {err}"))?
         .ok_or("Invalid Ed25519 private key file (expected a 64-character lowercase hex seed)")?;

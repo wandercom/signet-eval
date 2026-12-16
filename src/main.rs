@@ -342,8 +342,14 @@ fn run() -> i32 {
                 println!("Enforcement: active");
             }
 
+            // Pinned: the hook ignores these, so say so rather than list them as in force
+            let ignored = if policy_signature::pinned() {
+                " (ignored: signed policy pinned)"
+            } else {
+                ""
+            };
             if !disabled_sessions.is_empty() {
-                println!("\nDisabled sessions:");
+                println!("\nDisabled sessions{ignored}:");
                 for s in &disabled_sessions {
                     println!("  {s}");
                 }
@@ -352,7 +358,7 @@ fn run() -> i32 {
             println!("{}", secret_mask_status());
 
             if !pauses.is_empty() {
-                println!("\nActive pauses:");
+                println!("\nActive pauses{ignored}:");
                 for p in &pauses {
                     let rule_label = p.rule.as_deref().unwrap_or("(all non-locked)");
                     let session_label = p.session.as_deref().unwrap_or("(all sessions)");
@@ -555,10 +561,8 @@ fn run() -> i32 {
         Some(Command::Sign) => match vault::try_load_vault() {
             Some(v) => {
                 let mut ok = true;
-                let mut wrote_policy_hmac = false;
                 match vault::sign_policy(v.session_key(), &policy_path) {
                     Ok(_) => {
-                        wrote_policy_hmac = true;
                         println!(
                             "Policy signed: {}",
                             policy_path.with_extension("hmac").display()
@@ -572,7 +576,6 @@ fn run() -> i32 {
                 if rules_path.exists() {
                     match vault::sign_policy(v.session_key(), &rules_path) {
                         Ok(_) => {
-                            wrote_policy_hmac = true;
                             println!(
                                 "Rules signed: {}",
                                 rules_path.with_extension("hmac").display()
@@ -596,9 +599,6 @@ fn run() -> i32 {
                             ok = false;
                         }
                     }
-                }
-                if wrote_policy_hmac {
-                    print_policy_resign_notice();
                 }
                 if ok {
                     0

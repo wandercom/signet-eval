@@ -34,24 +34,24 @@ fn load_rules_raw() -> Vec<PolicyRule> {
     crate::policy::load_rules(&rules_path())
 }
 
-fn save_rules(rules: &[PolicyRule]) {
-    let path = rules_path();
+/// Writes YAML, reporting failure (e.g. a read-only, signed deployment) so no change is claimed that wasn't made.
+fn save_yaml(
+    path: &std::path::Path,
+    yaml: Result<String, serde_yaml::Error>,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    if let Ok(yaml) = serde_yaml::to_string(rules) {
-        std::fs::write(&path, &yaml).ok();
-    }
+    let yaml = yaml.map_err(|err| format!("Could not serialize {}: {err}", path.display()))?;
+    std::fs::write(path, yaml).map_err(|err| format!("Could not write {}: {err}", path.display()))
 }
 
-fn save_policy(config: &PolicyConfig) {
-    let path = policy_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    if let Ok(yaml) = serde_yaml::to_string(config) {
-        std::fs::write(&path, &yaml).ok();
-    }
+fn save_rules(rules: &[PolicyRule]) -> Result<(), String> {
+    save_yaml(&rules_path(), serde_yaml::to_string(rules))
+}
+
+fn save_policy(config: &PolicyConfig) -> Result<(), String> {
+    save_yaml(&policy_path(), serde_yaml::to_string(config))
 }
 
 /// Auto-sign both policy and rules files after MCP modifications (if vault is available).
@@ -495,7 +495,9 @@ fn handle_add_rule(args: &serde_json::Map<String, Value>) -> String {
         ensure,
         inject: None,
     });
-    save_rules(&user_rules);
+    if let Err(error) = save_rules(&user_rules) {
+        return error;
+    }
     auto_sign();
     with_resign_notice(format!(
         "Added rule '{name}' ({action:?}) to user rules: {reason}"
@@ -523,7 +525,9 @@ fn handle_remove_rule(args: &serde_json::Map<String, Value>) -> String {
     if user_rules.len() == before {
         return format!("Rule '{name}' not found in user rules.");
     }
-    save_rules(&user_rules);
+    if let Err(error) = save_rules(&user_rules) {
+        return error;
+    }
     auto_sign();
     with_resign_notice(format!("Removed rule '{name}' from user rules."))
 }
@@ -564,7 +568,9 @@ fn handle_set_limit(args: &serde_json::Map<String, Value>) -> String {
         ensure: None,
         inject: None,
     });
-    save_policy(&config);
+    if let Err(error) = save_policy(&config) {
+        return error;
+    }
     auto_sign();
     with_resign_notice(format!("Set ${max_amount:.0}/{per} limit on {category}."))
 }
@@ -704,9 +710,13 @@ fn handle_validate(args: &serde_json::Map<String, Value>) -> String {
                         config.rules.len()
                     ));
                 } else {
-                    lines.push(format!("Fixed: {}", result.description));
-                    save_policy(&config);
-                    auto_sign();
+                    match save_policy(&config) {
+                        Ok(()) => {
+                            lines.push(format!("Fixed: {}", result.description));
+                            auto_sign();
+                        }
+                        Err(error) => lines.push(format!("Not fixed: {error}")),
+                    }
                 }
             }
             let diagnostics = crate::policy::validate_system_policy(&config);
@@ -820,7 +830,9 @@ fn handle_reorder_rule(args: &serde_json::Map<String, Value>) -> String {
             let rule = user_rules.remove(old_idx);
             let new_idx = (position - 1).min(user_rules.len());
             user_rules.insert(new_idx, rule);
-            save_rules(&user_rules);
+            if let Err(error) = save_rules(&user_rules) {
+                return error;
+            }
             auto_sign();
             with_resign_notice(format!(
                 "Moved user rule '{name}' to position {} (within user rules).",
@@ -934,7 +946,9 @@ fn handle_edit_rule(args: &serde_json::Map<String, Value>) -> String {
                 });
                 changes.push("ensure");
             }
-            save_rules(&user_rules);
+            if let Err(error) = save_rules(&user_rules) {
+                return error;
+            }
             auto_sign();
             with_resign_notice(format!(
                 "Updated user rule '{name}': changed {}",
