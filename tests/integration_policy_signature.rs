@@ -149,21 +149,24 @@ fn sign_policy(dir: &Path) -> String {
         signature_path(&policy).is_file(),
         "sign-policy wrote no policy.yaml.sig"
     );
-    if rules.is_file() {
-        assert!(
-            signature_path(&rules).is_file(),
-            "rules.yaml is present but sign-policy wrote no rules.yaml.sig"
-        );
-    } else {
-        assert!(
-            !signature_path(&rules).exists(),
-            "sign-policy wrote rules.yaml.sig though rules.yaml is absent"
-        );
-    }
+    // Always written: an absent rules.yaml is signed as empty, so deleting it is detectable
+    assert!(
+        signature_path(&rules).is_file(),
+        "sign-policy wrote no rules.yaml.sig"
+    );
     pubkey
 }
 
 fn hook(dir: &Path, pubkey: Option<&str>) -> (String, String, i32) {
+    hook_input(dir, pubkey, &canary_input())
+}
+
+/// A command no rule denies: allowed by every signed policy here, denied only by the fail-closed fallback.
+fn benign_input() -> String {
+    serde_json::json!({"tool_name": "Bash", "tool_input": {"command": "echo benign"}}).to_string()
+}
+
+fn hook_input(dir: &Path, pubkey: Option<&str>, input: &str) -> (String, String, i32) {
     let policy = dir.join("policy.yaml");
     let rules = dir.join("rules.yaml");
     let mut cmd = isolated(dir);
@@ -184,7 +187,7 @@ fn hook(dir: &Path, pubkey: Option<&str>) -> (String, String, i32) {
         .stdin
         .as_mut()
         .unwrap()
-        .write_all(canary_input().as_bytes())
+        .write_all(input.as_bytes())
         .unwrap();
     let output = child.wait_with_output().unwrap();
     (
@@ -213,17 +216,25 @@ fn assert_canary_denied(stdout: &str, stderr: &str, code: i32, situation: &str) 
     );
 }
 
+/// The fail-closed fallback: the call is denied with a WARNING. (The fallback, not a still-applied custom rule, is
+/// shown by `assert_fallback_denies_benign`.)
 fn assert_fallback(stdout: &str, stderr: &str, code: i32, situation: &str) {
     assert_eq!(code, 0, "{situation}: hook exit {code}, stderr: {stderr}");
     assert_eq!(
         decision(stdout),
-        "allow",
-        "{situation}: custom rule still applied: {stdout}"
+        "deny",
+        "{situation}: failed check did not fail closed: {stdout}"
     );
     assert!(
         stderr.contains("WARNING"),
         "{situation}: stderr missing WARNING: {stderr}"
     );
+}
+
+/// A failed check denies even a command every signed policy here allows: the deny comes from the fallback.
+fn assert_fallback_denies_benign(dir: &Path, pubkey: &str, situation: &str) {
+    let (stdout, stderr, code) = hook_input(dir, Some(pubkey), &benign_input());
+    assert_fallback(&stdout, &stderr, code, situation);
 }
 
 /// Falsifier: a valid signature is ignored and the custom deny does not run.
@@ -234,6 +245,12 @@ fn valid_signature_applies_custom_deny() {
     let pubkey = sign_policy(dir.path());
     let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
     assert_canary_denied(&stdout, &stderr, code, "valid signature");
+    let (stdout, _, _) = hook_input(dir.path(), Some(&pubkey), &benign_input());
+    assert_eq!(
+        decision(&stdout),
+        "allow",
+        "valid signature denied a benign call: {stdout}"
+    );
 }
 
 /// Falsifier: edited policy bytes still verify, so the tampered deny still runs.
@@ -254,6 +271,7 @@ fn tampered_policy_falls_back_to_defaults() {
 
     let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
     assert_fallback(&stdout, &stderr, code, "tampered policy.yaml");
+    assert_fallback_denies_benign(dir.path(), &pubkey, "tampered policy.yaml, benign call");
 }
 
 /// Falsifier: a covered file with no .sig is still loaded.
@@ -268,6 +286,7 @@ fn missing_signature_falls_back_to_defaults() {
     std::fs::remove_file(signature_path(&policy)).unwrap();
     let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
     assert_fallback(&stdout, &stderr, code, "missing policy.yaml.sig");
+    assert_fallback_denies_benign(dir.path(), &pubkey, "missing policy.yaml.sig, benign call");
 
     // A present rules.yaml is covered too. Its deny must not apply without a .sig,
     // even when policy.yaml itself still verifies.
@@ -281,6 +300,7 @@ fn missing_signature_falls_back_to_defaults() {
     std::fs::remove_file(signature_path(&rules)).unwrap();
     let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
     assert_fallback(&stdout, &stderr, code, "missing rules.yaml.sig");
+    assert_fallback_denies_benign(dir.path(), &pubkey, "missing rules.yaml.sig, benign call");
 }
 
 /// Falsifier: the signature covers only the file bytes, so a rules.yaml signature
@@ -312,6 +332,80 @@ fn rules_signature_replayed_onto_identical_policy_is_refused() {
         code,
         "rules.yaml signature replayed onto policy.yaml",
     );
+    assert_fallback_denies_benign(dir.path(), &pubkey, "replayed signature, benign call");
+}
+
+/// Falsifier: deleting rules.yaml together with its .sig still verifies, dropping the signed user rules.
+#[test]
+fn deleting_signed_rules_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("policy.yaml"), PERMISSIVE_POLICY).unwrap();
+    let rules = dir.path().join("rules.yaml");
+    std::fs::write(&rules, CANARY_RULES).unwrap();
+    let pubkey = sign_policy(dir.path());
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_canary_denied(&stdout, &stderr, code, "signed rules present");
+    std::fs::remove_file(&rules).unwrap();
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_fallback(&stdout, &stderr, code, "rules.yaml deleted, .sig kept");
+    std::fs::remove_file(signature_path(&rules)).unwrap();
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_fallback(&stdout, &stderr, code, "rules.yaml and its .sig deleted");
+    assert_fallback_denies_benign(dir.path(), &pubkey, "rules deleted, benign call");
+}
+
+/// Falsifier: a policy signed without rules.yaml verifies against an unsigned rules.yaml added later.
+#[test]
+fn rules_added_after_signing_without_rules_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("policy.yaml"), PERMISSIVE_POLICY).unwrap();
+    let pubkey = sign_policy(dir.path());
+    let (stdout, _, _) = hook_input(dir.path(), Some(&pubkey), &benign_input());
+    assert_eq!(
+        decision(&stdout),
+        "allow",
+        "signed policy without rules denied a benign call: {stdout}"
+    );
+    std::fs::write(dir.path().join("rules.yaml"), "[]\n").unwrap();
+    assert_fallback_denies_benign(dir.path(), &pubkey, "unsigned rules.yaml added");
+}
+
+/// Falsifier: with a pin set, the disable or pause state files (outside signature coverage) switch enforcement off.
+#[test]
+fn pinned_policy_ignores_disable_and_pause_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("policy.yaml"), CANARY_POLICY).unwrap();
+    let pubkey = sign_policy(dir.path());
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("disabled"), "").unwrap();
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_canary_denied(&stdout, &stderr, code, "pinned, disabled file present");
+    std::fs::remove_file(state.join("disabled")).unwrap();
+    let until = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    std::fs::write(state.join("pause_until"), until.to_string()).unwrap();
+    let (stdout, stderr, code) = hook(dir.path(), Some(&pubkey));
+    assert_canary_denied(&stdout, &stderr, code, "pinned, pause_until present");
+}
+
+/// Falsifier: the pin-only guard leaks into normal use, so an unpinned `disable` no longer switches enforcement off.
+#[test]
+fn unpinned_disable_file_still_disables() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("policy.yaml"), CANARY_POLICY).unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("disabled"), "").unwrap();
+    let (stdout, _, _) = hook(dir.path(), None);
+    assert_eq!(
+        decision(&stdout),
+        "allow",
+        "unpinned disable file was ignored: {stdout}"
+    );
 }
 
 /// Falsifier: an empty pin is treated as unset, or a non-key pin disables checking.
@@ -327,6 +421,7 @@ fn malformed_or_empty_pubkey_falls_back_to_defaults() {
     for (label, pin) in [("empty", ""), ("non-hex of key length", non_hex.as_str())] {
         let (stdout, stderr, code) = hook(dir.path(), Some(pin));
         assert_fallback(&stdout, &stderr, code, label);
+        assert_fallback_denies_benign(dir.path(), pin, label);
     }
 }
 

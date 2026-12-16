@@ -157,7 +157,9 @@ fn validate_policy_source(raw: &str, allow_rule_list: bool) -> Result<(), &'stat
 }
 
 fn inactive() -> Option<&'static str> {
-    if vault::is_disabled_file() || vault::is_session_disabled() {
+    if crate::policy_signature::pinned() {
+        None
+    } else if vault::is_disabled_file() || vault::is_session_disabled() {
         Some("disabled")
     } else if vault::is_paused_file() || vault::is_globally_paused_json() {
         Some("paused")

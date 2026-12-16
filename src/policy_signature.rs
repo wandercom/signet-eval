@@ -138,11 +138,15 @@ pub fn sign(key_path: &Path, policy_path: &Path, rules_path: &Path) -> Result<St
     validate_for_signing(&policy, rules.as_deref())?;
     let system = stage_signature(&key, policy_path, "policy", &policy)
         .map_err(|err| format!("Cannot stage policy signature: {err}"))?;
-    let user = rules
-        .as_deref()
-        .map(|bytes| stage_signature(&key, rules_path, "rules", bytes))
-        .transpose()
-        .map_err(|err| format!("Cannot stage rules signature: {err}"))?;
+    // An absent rules file is signed as empty, so deleting rules.yaml (and its .sig) can't drop signed rules.
+    let user = Some(stage_signature(
+        &key,
+        rules_path,
+        "rules",
+        rules.as_deref().unwrap_or_default(),
+    ))
+    .transpose()
+    .map_err(|err| format!("Cannot stage rules signature: {err}"))?;
 
     // Publish complete files. A partial update still has to verify on the reader.
     for (staged, sidecar) in std::iter::once(system).chain(user) {
@@ -246,21 +250,38 @@ pub fn verify(
             .map_err(|_| VerificationError::UnreadablePolicy("Policy file is not UTF-8"))?;
         let rules = read_rules(rules_path)
             .map_err(|_| VerificationError::UnreadablePolicy("Cannot read rules file"))?;
-        if let Some(bytes) = &rules {
-            verify_file(&key, rules_path, "rules", bytes)
-                .map_err(VerificationError::IntegrityFailure)?;
-        }
+        // A missing rules file must carry a signature over empty content (see `sign`)
+        verify_file(
+            &key,
+            rules_path,
+            "rules",
+            rules.as_deref().unwrap_or_default(),
+        )
+        .map_err(VerificationError::IntegrityFailure)?;
         Ok(VerifiedPolicy { system, rules })
     })())
 }
 
-pub fn warn(error: &str) {
-    eprintln!("WARNING: Policy signature/integrity check failed ({error}). Using safe defaults.");
+/// Whether a signing key is pinned. When it is, nothing in the sandbox may switch enforcement off: the disable and
+/// pause state files are outside signature coverage, so the hook ignores them.
+pub fn pinned() -> bool {
+    std::env::var_os(PUBKEY_ENV).is_some()
 }
 
+pub fn warn(error: &str) {
+    eprintln!(
+        "WARNING: Policy signature/integrity check failed ({error}). Using safe defaults, denying by default."
+    );
+}
+
+/// Fails closed: the built-in rules with a deny default, so forcing a failed check never loosens a stricter signed
+/// policy.
 pub fn fallback(error: &str) -> policy::CompiledPolicy {
     warn(error);
-    policy::default_policy()
+    policy::CompiledPolicy {
+        default_action: policy::Decision::Deny,
+        ..policy::default_policy()
+    }
 }
 
 pub fn load_for_decision(
