@@ -295,7 +295,8 @@ fn handle_tool(name: &str, args: &serde_json::Map<String, Value>) -> String {
         "signet_condition_help" => handle_condition_help(),
         "signet_reorder_rule" => handle_reorder_rule(args),
         "signet_edit_rule" => handle_edit_rule(args),
-        "signet_sign_policy" => with_resign_notice(handle_sign_policy()),
+        // HMAC signing never changes the YAML, so no Ed25519 re-sign is due
+        "signet_sign_policy" => handle_sign_policy(),
         "signet_reset_session" => handle_reset_session(),
         "signet_use_credential" => handle_use_credential(args),
         "signet_preflight_submit" => handle_preflight_submit(args),

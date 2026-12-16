@@ -9,7 +9,7 @@ use tempfile::NamedTempFile;
 use crate::{policy, vault};
 
 pub const PUBKEY_ENV: &str = "SIGNET_POLICY_PUBKEY";
-const DOMAIN: &[u8] = b"signet-policy-sig-v1\0";
+const DOMAIN: &[u8] = b"signet-policy-sig-v2\0";
 
 fn signature_path(path: &Path) -> PathBuf {
     let mut sidecar = path.as_os_str().to_owned();
@@ -17,8 +17,18 @@ fn signature_path(path: &Path) -> PathBuf {
     PathBuf::from(sidecar)
 }
 
-fn message(role: &str, contents: &[u8]) -> Vec<u8> {
-    [DOMAIN, role.as_bytes(), b"\0", contents].concat()
+/// Both sidecars sign the same file pair, each under its own role: a file from one signed bundle can't be combined
+/// with a file from another signed with the same key. An absent rules file counts as empty content.
+fn message(role: &str, policy: &[u8], rules: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    [
+        DOMAIN,
+        role.as_bytes(),
+        b"\0",
+        &Sha256::digest(policy),
+        &Sha256::digest(rules),
+    ]
+    .concat()
 }
 
 fn decode_hex<const N: usize>(hex: &[u8]) -> Option<[u8; N]> {
@@ -78,9 +88,9 @@ fn stage_signature(
     key: &SigningKey,
     path: &Path,
     role: &str,
-    contents: &[u8],
+    pair: (&[u8], &[u8]),
 ) -> io::Result<(NamedTempFile, PathBuf)> {
-    let signature = key.sign(&message(role, contents));
+    let signature = key.sign(&message(role, pair.0, pair.1));
     let sidecar = signature_path(path);
     let directory = sidecar
         .parent()
@@ -136,20 +146,15 @@ pub fn sign(key_path: &Path, policy_path: &Path, rules_path: &Path) -> Result<St
     let policy = fs::read(policy_path).map_err(|err| format!("Cannot read policy file: {err}"))?;
     let rules = read_rules(rules_path).map_err(|err| format!("Cannot read rules file: {err}"))?;
     validate_for_signing(&policy, rules.as_deref())?;
-    let system = stage_signature(&key, policy_path, "policy", &policy)
-        .map_err(|err| format!("Cannot stage policy signature: {err}"))?;
     // An absent rules file is signed as empty, so deleting rules.yaml (and its .sig) can't drop signed rules.
-    let user = Some(stage_signature(
-        &key,
-        rules_path,
-        "rules",
-        rules.as_deref().unwrap_or_default(),
-    ))
-    .transpose()
-    .map_err(|err| format!("Cannot stage rules signature: {err}"))?;
+    let pair = (policy.as_slice(), rules.as_deref().unwrap_or_default());
+    let system = stage_signature(&key, policy_path, "policy", pair)
+        .map_err(|err| format!("Cannot stage policy signature: {err}"))?;
+    let user = stage_signature(&key, rules_path, "rules", pair)
+        .map_err(|err| format!("Cannot stage rules signature: {err}"))?;
 
     // Publish complete files. A partial update still has to verify on the reader.
-    for (staged, sidecar) in std::iter::once(system).chain(user) {
+    for (staged, sidecar) in [system, user] {
         staged
             .persist(sidecar)
             .map_err(|err| format!("Cannot publish policy signature: {}", err.error))?;
@@ -157,12 +162,20 @@ pub fn sign(key_path: &Path, policy_path: &Path, rules_path: &Path) -> Result<St
     Ok(encode_hex(key.verifying_key().as_bytes()))
 }
 
-fn verify_file(key: &VerifyingKey, path: &Path, role: &str, contents: &[u8]) -> Result<(), String> {
+fn verify_file(
+    key: &VerifyingKey,
+    path: &Path,
+    role: &str,
+    pair: (&[u8], &[u8]),
+) -> Result<(), String> {
     let signature = read_hex::<64>(&signature_path(path), false)
         .map_err(|_| format!("Cannot read {role} signature"))?
         .ok_or_else(|| format!("Malformed {role} signature"))?;
-    key.verify_strict(&message(role, contents), &Signature::from_bytes(&signature))
-        .map_err(|_| format!("Invalid {role} signature"))
+    key.verify_strict(
+        &message(role, pair.0, pair.1),
+        &Signature::from_bytes(&signature),
+    )
+    .map_err(|_| format!("Invalid {role} signature"))
 }
 
 pub struct VerifiedPolicy {
@@ -244,20 +257,16 @@ pub fn verify(
             .ok_or(VerificationError::InvalidPin)?;
         let system = fs::read(policy_path)
             .map_err(|_| VerificationError::UnreadablePolicy("Cannot read policy file"))?;
-        verify_file(&key, policy_path, "policy", &system)
+        let rules = read_rules(rules_path)
+            .map_err(|_| VerificationError::UnreadablePolicy("Cannot read rules file"))?;
+        // Each signature covers both files; a missing rules file counts as empty content (see `sign`)
+        let pair = (system.as_slice(), rules.as_deref().unwrap_or_default());
+        verify_file(&key, policy_path, "policy", pair)
+            .map_err(VerificationError::IntegrityFailure)?;
+        verify_file(&key, rules_path, "rules", pair)
             .map_err(VerificationError::IntegrityFailure)?;
         let system = String::from_utf8(system)
             .map_err(|_| VerificationError::UnreadablePolicy("Policy file is not UTF-8"))?;
-        let rules = read_rules(rules_path)
-            .map_err(|_| VerificationError::UnreadablePolicy("Cannot read rules file"))?;
-        // A missing rules file must carry a signature over empty content (see `sign`)
-        verify_file(
-            &key,
-            rules_path,
-            "rules",
-            rules.as_deref().unwrap_or_default(),
-        )
-        .map_err(VerificationError::IntegrityFailure)?;
         Ok(VerifiedPolicy { system, rules })
     })())
 }
@@ -269,18 +278,17 @@ pub fn pinned() -> bool {
 }
 
 pub fn warn(error: &str) {
-    eprintln!(
-        "WARNING: Policy signature/integrity check failed ({error}). Using safe defaults, denying by default."
-    );
+    eprintln!("WARNING: Policy signature/integrity check failed ({error}). Denying every call.");
 }
 
-/// Fails closed: the built-in rules with a deny default, so forcing a failed check never loosens a stricter signed
-/// policy.
+/// Fails closed: no rules and a deny default, so every call is denied. Built-in rules are left out on purpose: their
+/// ASK and ENSURE outcomes would turn a signed DENY into a prompt once a check fails.
 pub fn fallback(error: &str) -> policy::CompiledPolicy {
     warn(error);
     policy::CompiledPolicy {
+        rules: Vec::new(),
         default_action: policy::Decision::Deny,
-        ..policy::default_policy()
+        has_inject_rules: false,
     }
 }
 

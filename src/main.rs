@@ -192,6 +192,10 @@ fn print_policy_resign_notice() {
     }
 }
 
+const PINNED_OVERRIDE: &str =
+    "SIGNET_POLICY_PUBKEY is set: a signed policy is pinned, so enforcement can't be \
+disabled or paused here. Change the signed policy on the signing machine instead.";
+
 fn run() -> i32 {
     let cli = Cli::parse();
     let policy_path = expand_home(&cli.policy_path);
@@ -325,7 +329,11 @@ fn run() -> i32 {
             let globally_paused = vault::is_paused_file();
             let pauses = vault::list_pauses();
 
-            if globally_disabled {
+            if policy_signature::pinned() {
+                println!(
+                    "Enforcement: active (signed policy pinned; disable and pause are ignored)"
+                );
+            } else if globally_disabled {
                 println!("Enforcement: DISABLED (global)");
             } else if globally_paused {
                 let until = vault::pause_until_file();
@@ -846,6 +854,10 @@ fn run() -> i32 {
             rule,
             session,
         }) => {
+            if policy_signature::pinned() {
+                eprintln!("{PINNED_OVERRIDE}");
+                return 1;
+            }
             // 0 = indefinite, only allowed with --session
             if minutes == 0 && session.is_none() {
                 eprintln!("Indefinite pause (0) requires --session.");
@@ -957,6 +969,10 @@ fn run() -> i32 {
             0
         }
         Some(Command::Disable { session }) => {
+            if policy_signature::pinned() {
+                eprintln!("{PINNED_OVERRIDE}");
+                return 1;
+            }
             if let Some(ref s) = session {
                 vault::add_disabled_session(s);
                 println!("Policy enforcement FULLY disabled for session '{s}'.");
