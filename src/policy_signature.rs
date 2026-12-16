@@ -138,8 +138,12 @@ fn validate_for_signing(system: &[u8], rules: Option<&[u8]>) -> Result<(), &'sta
     Ok(())
 }
 
-/// The file a path names, resolved through its directory (the file itself may not exist yet, as a sidecar).
+/// The file a path names: an existing file resolved to its final target, a missing one (a sidecar not written yet)
+/// through its directory.
 fn resolved(path: &Path) -> std::path::PathBuf {
+    if let Ok(target) = fs::canonicalize(path) {
+        return target;
+    }
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -164,8 +168,15 @@ pub fn sign(key_path: &Path, policy_path: &Path, rules_path: &Path) -> Result<St
         resolved(&signature_path(policy_path)),
         resolved(&signature_path(rules_path)),
     ];
-    if [&policy, &rules, &sidecars[0], &sidecars[1]].contains(&&key) {
-        return Err("The private key file is also a policy, rules or signature path".into());
+    if [&policy, &rules].contains(&&key) {
+        return Err("The private key file is also the policy or rules file".into());
+    }
+    // Publishing a sidecar over any input would destroy it
+    if [&key, &policy, &rules]
+        .iter()
+        .any(|input| sidecars.contains(input))
+    {
+        return Err("A signature path is also the private key, policy or rules file".into());
     }
     let seed = read_hex::<32>(key_path, true)
         .map_err(|err| format!("Cannot read Ed25519 private key file: {err}"))?

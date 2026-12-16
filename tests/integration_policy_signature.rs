@@ -523,8 +523,14 @@ fn sign_policy_refuses_colliding_paths() {
     std::fs::write(&rules, CANARY_RULES).unwrap();
     let seed = format!("{}\n", throwaway_seed_hex());
     let rules_sig = signature_path(&rules);
+    let policy_sig = signature_path(&policy);
     for (label, rules_arg, key_path) in [
         ("key is the rules sidecar", &rules, &rules_sig),
+        (
+            "rules path is the policy sidecar",
+            &policy_sig,
+            &dir.path().join("throwaway.seed"),
+        ),
         (
             "policy and rules are one file",
             &policy,

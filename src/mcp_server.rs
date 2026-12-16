@@ -46,12 +46,24 @@ fn save_yaml(
     std::fs::write(path, yaml).map_err(|err| format!("Could not write {}: {err}", path.display()))
 }
 
+thread_local! {
+    /// Set when a tool's policy or rules write failed, so `call_tool` reports `isError: true`.
+    static WRITE_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn flag_write_failure<T>(result: Result<T, String>) -> Result<T, String> {
+    if result.is_err() {
+        WRITE_FAILED.with(|failed| failed.set(true));
+    }
+    result
+}
+
 fn save_rules(rules: &[PolicyRule]) -> Result<(), String> {
-    save_yaml(&rules_path(), serde_yaml::to_string(rules))
+    flag_write_failure(save_yaml(&rules_path(), serde_yaml::to_string(rules)))
 }
 
 fn save_policy(config: &PolicyConfig) -> Result<(), String> {
-    save_yaml(&policy_path(), serde_yaml::to_string(config))
+    flag_write_failure(save_yaml(&policy_path(), serde_yaml::to_string(config)))
 }
 
 /// Auto-sign both policy and rules files after MCP modifications (if vault is available).
@@ -268,8 +280,14 @@ impl ServerHandler for SignetMcpServer {
             let empty = serde_json::Map::new();
             let args_map = request.arguments.as_ref().unwrap_or(&empty);
             let args = &args_map;
+            WRITE_FAILED.with(|failed| failed.set(false));
             let result = handle_tool(&request.name, args);
-            Ok(CallToolResult::success(vec![ContentBlock::text(result)]))
+            let content = vec![ContentBlock::text(result)];
+            if WRITE_FAILED.with(|failed| failed.replace(false)) {
+                Ok(CallToolResult::error(content))
+            } else {
+                Ok(CallToolResult::success(content))
+            }
         }
     }
 }
@@ -703,6 +721,7 @@ fn handle_validate(args: &serde_json::Map<String, Value>) -> String {
     match crate::policy::load_policy_config(&path) {
         Ok(mut config) => {
             if fix {
+                let original = config.clone();
                 let result = crate::policy::fix_system_policy(&mut config);
                 if result.rules_removed.is_empty() && result.rules_modified.is_empty() {
                     lines.push(format!(
@@ -712,10 +731,15 @@ fn handle_validate(args: &serde_json::Map<String, Value>) -> String {
                 } else {
                     match save_policy(&config) {
                         Ok(()) => {
-                            lines.push(format!("Fixed: {}", result.description));
+                            lines
+                                .push(with_resign_notice(format!("Fixed: {}", result.description)));
                             auto_sign();
                         }
-                        Err(error) => lines.push(format!("Not fixed: {error}")),
+                        Err(error) => {
+                            lines.push(format!("Not fixed: {error}"));
+                            // Nothing was written: report the policy as it still is
+                            config = original;
+                        }
                     }
                 }
             }
