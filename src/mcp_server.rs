@@ -46,7 +46,17 @@ fn save_yaml(
     let failed = |err: std::io::Error| format!("Could not write {}: {err}", path.display());
     // An existing file is replaced where it really lives (a linked policy keeps its link), and only if it could be
     // written in place: a read-only file stays read-only, as a plain write would have left it.
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = match std::fs::canonicalize(path) {
+        Ok(target) => target,
+        // A link whose target is missing: refuse rather than replace the link with a plain file
+        Err(_) if std::fs::symlink_metadata(path).is_ok() => {
+            return Err(format!(
+                "Could not write {}: it links to a file that does not exist",
+                path.display()
+            ))
+        }
+        Err(_) => path.to_path_buf(),
+    };
     if target.exists() {
         std::fs::OpenOptions::new()
             .write(true)
@@ -59,11 +69,22 @@ fn save_yaml(
         _ => std::path::Path::new("."),
     };
     let mut staged = tempfile::NamedTempFile::new_in(dir).map_err(failed)?;
-    if let Ok(meta) = std::fs::metadata(&target) {
-        staged
+    match std::fs::metadata(&target) {
+        Ok(meta) => staged
             .as_file()
             .set_permissions(meta.permissions())
-            .map_err(failed)?;
+            .map_err(failed)?,
+        // A new file gets the mode a plain write would usually create (tempfile's own is 0600)
+        #[cfg(unix)]
+        Err(_) => {
+            use std::os::unix::fs::PermissionsExt;
+            staged
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o644))
+                .map_err(failed)?
+        }
+        #[cfg(not(unix))]
+        Err(_) => {}
     }
     use std::io::Write;
     staged.write_all(yaml.as_bytes()).map_err(failed)?;
