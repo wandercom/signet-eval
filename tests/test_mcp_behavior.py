@@ -254,6 +254,22 @@ class MCPBehavior(unittest.TestCase):
         self.assertFalse(os.path.exists(missing))
         self.assertIsNone(c.p.poll())
 
+    def test_hard_linked_rules_file_is_refused_and_read_back_unchanged(self):
+        # Another path to the same rules.yaml would keep serving the old rules after an atomic replace: refuse
+        self.write_policy([SENTINEL])
+        other = os.path.join(self.tmp, 'other-path-rules.yaml')
+        os.link(self.rules, other)
+        before = self.read(self.rules)
+        c = self.start()
+        r = c.req('tools/call', {'name': 'signet_add_rule', 'arguments': {
+            'name': 'hardlink_probe', 'tool_pattern': '^Probe$', 'conditions': ['true'],
+            'action': 'DENY', 'reason': 'probe'}})
+        self.assertTrue(r.get('isError'), r)
+        self.assertEqual((self.read(self.rules), self.read(other)), (before, before))
+        self.assertEqual(os.stat(self.rules).st_ino, os.stat(other).st_ino)
+        self.assertNotIn('hardlink_probe', self.call(c, 'signet_list_rules', {}))
+        self.assertIsNone(c.p.poll())
+
     def test_new_rules_file_follows_the_umask(self):
         # A rules.yaml the edit creates gets the mode a plain write would: 0666 less the umask
         for mask, mode in ((0o077, 0o600), (0o022, 0o644)):

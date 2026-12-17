@@ -70,6 +70,20 @@ fn save_yaml(
             .write(true)
             .open(&target)
             .map_err(failed)?;
+        // Replacing a file with other hard links would leave them serving the old policy while this edit claims
+        // success: refuse instead
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let links = std::fs::metadata(&target).map_err(failed)?.nlink();
+            if links > 1 {
+                return Err(format!(
+                    "Could not write {}: the file has {links} hard links, and replacing it would leave the others on \
+                     the old policy",
+                    path.display()
+                ));
+            }
+        }
     }
     // Write beside the file, then rename over it: a failed or partial write never leaves a truncated policy
     let dir = match target.parent() {
