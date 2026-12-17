@@ -240,6 +240,37 @@ class MCPBehavior(unittest.TestCase):
         self.assertIn('linked_probe', self.read(real))
         self.assertIsNone(c.p.poll())
 
+    def test_link_to_a_missing_file_is_refused_and_kept(self):
+        self.write_policy([SENTINEL])
+        os.remove(self.rules)
+        missing = os.path.join(self.tmp, 'gone-rules.yaml')
+        os.symlink(missing, self.rules)
+        c = self.start()
+        r = c.req('tools/call', {'name': 'signet_add_rule', 'arguments': {
+            'name': 'dangling_probe', 'tool_pattern': '^Probe$', 'conditions': ['true'],
+            'action': 'DENY', 'reason': 'probe'}})
+        self.assertTrue(r.get('isError'), r)
+        self.assertTrue(os.path.islink(self.rules))
+        self.assertFalse(os.path.exists(missing))
+        self.assertIsNone(c.p.poll())
+
+    def test_new_rules_file_follows_the_umask(self):
+        # A rules.yaml the edit creates gets the mode a plain write would: 0666 less the umask
+        for mask, mode in ((0o077, 0o600), (0o022, 0o644)):
+            with self.subTest(umask=oct(mask)):
+                self.write_policy([SENTINEL])
+                os.remove(self.rules)
+                old = os.umask(mask)
+                try:
+                    c = self.start()
+                finally:
+                    os.umask(old)
+                self.call(c, 'signet_add_rule', {
+                    'name': 'umask_probe_%o' % mask, 'tool_pattern': '^Probe$', 'conditions': ['true'],
+                    'action': 'DENY', 'reason': 'probe'})
+                self.assertEqual(os.stat(self.rules).st_mode & 0o777, mode)
+                c.close()
+
 
 if __name__ == '__main__':
     unittest.main()

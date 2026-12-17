@@ -48,14 +48,22 @@ fn save_yaml(
     // written in place: a read-only file stays read-only, as a plain write would have left it.
     let target = match std::fs::canonicalize(path) {
         Ok(target) => target,
-        // A link whose target is missing: refuse rather than replace the link with a plain file
-        Err(_) if std::fs::symlink_metadata(path).is_ok() => {
+        // No file yet: create it
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(path).is_err() =>
+        {
+            path.to_path_buf()
+        }
+        // A link to a missing file: refuse rather than replace the link with a plain file
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(format!(
                 "Could not write {}: it links to a file that does not exist",
                 path.display()
             ))
         }
-        Err(_) => path.to_path_buf(),
+        // Anything else (permission denied, a link loop): report it as it is
+        Err(err) => return Err(failed(err)),
     };
     if target.exists() {
         std::fs::OpenOptions::new()
@@ -68,23 +76,20 @@ fn save_yaml(
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => std::path::Path::new("."),
     };
-    let mut staged = tempfile::NamedTempFile::new_in(dir).map_err(failed)?;
-    match std::fs::metadata(&target) {
-        Ok(meta) => staged
+    // Created as a plain write would create it (0666 less the umask; tempfile's own default is 0600), then given the
+    // replaced file's mode when there is one
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut staged = builder.tempfile_in(dir).map_err(failed)?;
+    if let Ok(meta) = std::fs::metadata(&target) {
+        staged
             .as_file()
             .set_permissions(meta.permissions())
-            .map_err(failed)?,
-        // A new file gets the mode a plain write would usually create (tempfile's own is 0600)
-        #[cfg(unix)]
-        Err(_) => {
-            use std::os::unix::fs::PermissionsExt;
-            staged
-                .as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o644))
-                .map_err(failed)?
-        }
-        #[cfg(not(unix))]
-        Err(_) => {}
+            .map_err(failed)?;
     }
     use std::io::Write;
     staged.write_all(yaml.as_bytes()).map_err(failed)?;
