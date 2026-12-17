@@ -512,6 +512,45 @@ fn sign_policy_refuses_invalid_policy() {
     assert_no_sig_files(dir.path());
 }
 
+/// Falsifier: two names for one file (a hard link) pass as separate policy and rules inputs because only the
+/// paths are compared. Refused, with neither input changed and no signature published.
+#[cfg(unix)]
+#[test]
+fn sign_policy_refuses_one_file_under_two_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    let rules = dir.path().join("rules.yaml");
+    std::fs::write(&policy, CANARY_POLICY).unwrap();
+    std::fs::hard_link(&policy, &rules).unwrap();
+    let key_path = dir.path().join("throwaway.seed");
+    std::fs::write(&key_path, format!("{}\n", throwaway_seed_hex())).unwrap();
+    let output = isolated(dir.path())
+        .args([
+            "--policy-path",
+            policy.to_str().unwrap(),
+            "--rules-path",
+            rules.to_str().unwrap(),
+            "sign-policy",
+            "--key",
+            key_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to start signet-eval");
+    assert_ne!(
+        output.status.code().unwrap_or(-1),
+        0,
+        "signed one file as both policy and rules"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("same file"),
+        "refusal does not name the cause: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&policy).unwrap(), CANARY_POLICY);
+    assert_eq!(std::fs::read_to_string(&rules).unwrap(), CANARY_POLICY);
+    assert_no_sig_files(dir.path());
+}
+
 /// Falsifier: sign-policy publishes a sidecar over the seed (destroying it), or signs
 /// one file in both roles (unverifiable).
 #[test]

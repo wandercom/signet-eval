@@ -154,27 +154,35 @@ fn resolved(path: &Path) -> std::path::PathBuf {
     }
 }
 
+/// Whether two paths name the same file: the same resolved path, or (when both exist) the same filesystem
+/// identity, so two hard-linked names for one file count as one.
+fn same_file(a: &Path, b: &Path) -> bool {
+    if resolved(a) == resolved(b) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (fs::metadata(a), fs::metadata(b)) {
+            return a.dev() == b.dev() && a.ino() == b.ino();
+        }
+    }
+    false
+}
+
 pub fn sign(key_path: &Path, policy_path: &Path, rules_path: &Path) -> Result<String, String> {
     // Publishing a sidecar over the seed or a YAML file would destroy it, and one file in both roles can't verify
-    let (key, policy, rules) = (
-        resolved(key_path),
-        resolved(policy_path),
-        resolved(rules_path),
-    );
-    if policy == rules {
+    if same_file(policy_path, rules_path) {
         return Err("Policy and rules paths name the same file".into());
     }
-    let sidecars = [
-        resolved(&signature_path(policy_path)),
-        resolved(&signature_path(rules_path)),
-    ];
-    if [&policy, &rules].contains(&&key) {
+    if same_file(key_path, policy_path) || same_file(key_path, rules_path) {
         return Err("The private key file is also the policy or rules file".into());
     }
+    let (policy_sig, rules_sig) = (signature_path(policy_path), signature_path(rules_path));
     // Publishing a sidecar over any input would destroy it
-    if [&key, &policy, &rules]
+    if [key_path, policy_path, rules_path]
         .iter()
-        .any(|input| sidecars.contains(input))
+        .any(|input| same_file(input, &policy_sig) || same_file(input, &rules_sig))
     {
         return Err("A signature path is also the private key, policy or rules file".into());
     }
