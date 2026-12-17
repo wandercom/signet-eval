@@ -43,7 +43,24 @@ fn save_yaml(
         std::fs::create_dir_all(parent).ok();
     }
     let yaml = yaml.map_err(|err| format!("Could not serialize {}: {err}", path.display()))?;
-    std::fs::write(path, yaml).map_err(|err| format!("Could not write {}: {err}", path.display()))
+    let failed = |err: std::io::Error| format!("Could not write {}: {err}", path.display());
+    // Write beside the file, then rename over it: a failed or partial write never leaves a truncated policy
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    };
+    let mut staged = tempfile::NamedTempFile::new_in(dir).map_err(failed)?;
+    if let Ok(meta) = std::fs::metadata(path) {
+        staged
+            .as_file()
+            .set_permissions(meta.permissions())
+            .map_err(failed)?;
+    }
+    use std::io::Write;
+    staged.write_all(yaml.as_bytes()).map_err(failed)?;
+    staged.as_file().sync_all().map_err(failed)?;
+    staged.persist(path).map_err(|err| failed(err.error))?;
+    Ok(())
 }
 
 thread_local! {

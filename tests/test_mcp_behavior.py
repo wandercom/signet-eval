@@ -188,6 +188,26 @@ class MCPBehavior(unittest.TestCase):
         self.assertIn('original-snapshot-marker', self.read(self.pol))
         self.assertIsNone(c.p.poll())
 
+    @unittest.skipIf(hasattr(os, 'geteuid') and os.geteuid() == 0, 'root ignores the read-only directory')
+    def test_failed_write_is_an_error_and_keeps_the_last_policy(self):
+        # A read-only policy directory (a signed, read-only deployment): the edit must fail as isError and leave
+        # both files byte-for-byte intact, not truncated
+        self.write_policy([SENTINEL])
+        before = (self.read(self.pol), self.read(self.rules))
+        os.chmod(self.sdir, 0o555)
+        self.addCleanup(os.chmod, self.sdir, 0o755)
+        c = self.start()
+        r = c.req('tools/call', {'name': 'signet_add_rule', 'arguments': {
+            'name': 'write_failure_probe', 'tool_pattern': '^Probe$', 'conditions': ['true'],
+            'action': 'DENY', 'reason': 'probe'}})
+        self.assertTrue(r.get('isError'), r)
+        text = '\n'.join(b.get('text', '') for b in r.get('content', []))
+        self.assertIn('Could not write', text)
+        self.assertNotIn('re-signed', text)
+        self.assertEqual((self.read(self.pol), self.read(self.rules)), before)
+        self.assertEqual(sorted(os.listdir(self.sdir)), ['policy.yaml', 'rules.yaml'])
+        self.assertIsNone(c.p.poll())
+
 
 if __name__ == '__main__':
     unittest.main()

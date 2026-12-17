@@ -2100,4 +2100,63 @@ mod tests {
         // After reset, previous spend is before the new session start
         assert_eq!(vault.session_spend("books"), 0.0);
     }
+
+    /// Falsifier: with a pin and an unlocked vault, a valid Ed25519 signature alone loads the policy, or a valid
+    /// HMAC alone does. Both checks must pass; either failing denies everything.
+    #[test]
+    fn test_pinned_policy_with_unlocked_vault_requires_both_checks() {
+        use crate::policy::{evaluate, Decision, ToolCall};
+        use crate::policy_signature::{load_for_decision, sign, PUBKEY_ENV};
+        let _guard = ENV_LOCK.lock().unwrap();
+        let saved = (std::env::var_os("SIGNET_DIR"), std::env::var_os(PUBKEY_ENV));
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("SIGNET_DIR", dir.path());
+        let vault = setup_vault("test-passphrase").unwrap();
+        let (policy, rules) = (
+            dir.path().join("policy.yaml"),
+            dir.path().join("rules.yaml"),
+        );
+        std::fs::write(&policy, "version: 1\ndefault_action: ALLOW\nrules: []\n").unwrap();
+        let seed = dir.path().join("throwaway.seed");
+        std::fs::write(&seed, format!("{}\n", "11".repeat(32))).unwrap();
+        let pin = sign(&seed, &policy, &rules).unwrap();
+        std::env::set_var(PUBKEY_ENV, &pin);
+        let probe = ToolCall {
+            tool_name: "BenignProbe".into(),
+            parameters: serde_json::json!({}),
+        };
+        let decide = || {
+            let compiled = load_for_decision(&policy, &rules, Some(vault.session_key())).unwrap();
+            evaluate(&probe, &compiled, None).decision
+        };
+
+        // Signature valid, no HMAC yet: the vault check fails closed
+        assert_eq!(decide(), Decision::Deny, "loaded without the vault HMAC");
+        // Both valid: the signed policy (default ALLOW) decides
+        sign_policy(vault.session_key(), &policy).unwrap();
+        assert_eq!(
+            decide(),
+            Decision::Allow,
+            "valid signature and HMAC did not load"
+        );
+        // HMAC tampered, signature still valid: denied
+        std::fs::write(policy.with_extension("hmac"), "00").unwrap();
+        assert_eq!(decide(), Decision::Deny, "loaded with a bad HMAC");
+        // HMAC restored, signature invalidated by a re-sign with another key: denied
+        sign_policy(vault.session_key(), &policy).unwrap();
+        std::fs::write(&seed, format!("{}\n", "22".repeat(32))).unwrap();
+        sign(&seed, &policy, &rules).unwrap();
+        assert_eq!(
+            decide(),
+            Decision::Deny,
+            "loaded with a signature from another key"
+        );
+
+        for (key, value) in [("SIGNET_DIR", saved.0), (PUBKEY_ENV, saved.1)] {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
 }

@@ -137,17 +137,24 @@ fn load_legacy_policy(
     Ok(policy::load_merged_policy(policy_path, rules_path))
 }
 
-fn validate_policy_source(raw: &str, allow_rule_list: bool) -> Result<(), &'static str> {
+/// `user_rules` false: the system policy, validated as `sign-policy` and `validate` do (`validate_system_policy`,
+/// which ignores retired rules the loader drops). true: user rules (a list or a full config), validated as rules.
+fn validate_policy_source(raw: &str, user_rules: bool) -> Result<(), &'static str> {
     let parsed = match serde_yaml::from_str::<policy::PolicyConfig>(raw) {
         Ok(config) => config,
-        Err(_) if allow_rule_list => policy::PolicyConfig {
+        Err(_) if user_rules => policy::PolicyConfig {
             version: 1,
             default_action: policy::Decision::Allow,
             rules: serde_yaml::from_str(raw).map_err(|_| "policy_invalid")?,
         },
         Err(_) => return Err("policy_invalid"),
     };
-    if policy::validate_policy(&parsed)
+    let diagnostics = if user_rules {
+        policy::validate_policy(&parsed)
+    } else {
+        policy::validate_system_policy(&parsed)
+    };
+    if diagnostics
         .iter()
         .any(|diagnostic| diagnostic.severity == policy::DiagnosticSeverity::Error)
     {

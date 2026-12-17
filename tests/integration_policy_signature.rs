@@ -868,6 +868,34 @@ fn validate_reports_signature_verification() {
     );
 }
 
+/// Falsifier: sign-policy and validate accept a system policy that pinned task admission rejects. A retired
+/// built-in (dropped on load) with an invalid pattern is the case they disagreed on.
+#[test]
+fn signing_validation_and_admission_agree_on_system_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("policy.yaml"),
+        "version: 1\ndefault_action: ALLOW\nrules:\n- name: github_identity_guard\n  tool_pattern: '('\n  conditions: ['true']\n  action: DENY\n  reason: retired\n",
+    )
+    .unwrap();
+    let pubkey = sign_policy(dir.path());
+    let (_, stderr, code) = validate(dir.path(), Some(&pubkey));
+    assert_eq!(
+        code, 0,
+        "validate rejected a policy sign-policy accepted: {stderr}"
+    );
+    let state = integration(
+        dir.path(),
+        "describe",
+        &admission_scope(dir.path()),
+        Some(&pubkey),
+    );
+    assert_eq!(
+        state["active"], true,
+        "admission rejected a policy signing and validate accept: {state}"
+    );
+}
+
 /// Falsifier: a signed user deny of TaskCreate is ignored and admission allows it.
 #[test]
 fn signed_rules_deny_task_admission() {
