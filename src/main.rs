@@ -2,6 +2,7 @@ mod claude_install;
 mod hook;
 mod integration;
 mod policy;
+mod policy_signature;
 mod redaction;
 mod secret_mask;
 mod vault;
@@ -81,6 +82,13 @@ enum Command {
     ResetSession,
     /// Sign the policy file (HMAC integrity protection)
     Sign,
+    /// Write Ed25519 signatures for the policy and user rules
+    #[command(hide = true)]
+    SignPolicy {
+        /// File containing the private key seed as lowercase hex
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+    },
     /// Unlock vault and refresh session key
     Unlock,
     /// Validate the policy file
@@ -91,6 +99,9 @@ enum Command {
         /// Show what --fix would change without writing (requires --fix)
         #[arg(long, requires = "fix")]
         dry_run: bool,
+        /// Report signature status even when no public key is pinned
+        #[arg(long, hide = true)]
+        signature_status: bool,
     },
     /// Run MCP management server (conversational policy editing)
     #[cfg(feature = "mcp")]
@@ -175,6 +186,16 @@ fn secret_mask_status() -> String {
     }
 }
 
+fn print_policy_resign_notice() {
+    if std::env::var_os(policy_signature::PUBKEY_ENV).is_some() {
+        println!("Run sign-policy to sign the updated policy.");
+    }
+}
+
+const PINNED_OVERRIDE: &str =
+    "SIGNET_POLICY_PUBKEY is set: a signed policy is pinned, so enforcement can't be \
+disabled or paused here. Change the signed policy on the signing machine instead.";
+
 fn run() -> i32 {
     let cli = Cli::parse();
     let policy_path = expand_home(&cli.policy_path);
@@ -193,6 +214,13 @@ fn run() -> i32 {
         }
         None | Some(Command::Eval) => {
             let v = vault::try_load_vault();
+            if let Some(compiled) = policy_signature::load_for_decision(
+                &policy_path,
+                &rules_path,
+                v.as_ref().map(vault::Vault::session_key),
+            ) {
+                return hook::run_hook_with_adapter(&compiled, v.as_ref(), adapter);
+            }
             // If vault exists, verify HMAC for both policy files — tampered files fall back to safe defaults.
             // Without vault, files are loaded as-is (no cryptographic verification).
             // HMAC (requires vault setup) is the real integrity guarantee.
@@ -262,6 +290,7 @@ fn run() -> i32 {
             } else {
                 println!("User rules preserved at {}", rules_path.display());
             }
+            print_policy_resign_notice();
             0
         }
         Some(Command::Setup) => {
@@ -300,7 +329,11 @@ fn run() -> i32 {
             let globally_paused = vault::is_paused_file();
             let pauses = vault::list_pauses();
 
-            if globally_disabled {
+            if policy_signature::pinned() {
+                println!(
+                    "Enforcement: active (signed policy pinned; disable and pause are ignored)"
+                );
+            } else if globally_disabled {
                 println!("Enforcement: DISABLED (global)");
             } else if globally_paused {
                 let until = vault::pause_until_file();
@@ -309,8 +342,14 @@ fn run() -> i32 {
                 println!("Enforcement: active");
             }
 
+            // Pinned: the hook ignores these, so say so rather than list them as in force
+            let ignored = if policy_signature::pinned() {
+                " (ignored: signed policy pinned)"
+            } else {
+                ""
+            };
             if !disabled_sessions.is_empty() {
-                println!("\nDisabled sessions:");
+                println!("\nDisabled sessions{ignored}:");
                 for s in &disabled_sessions {
                     println!("  {s}");
                 }
@@ -319,7 +358,7 @@ fn run() -> i32 {
             println!("{}", secret_mask_status());
 
             if !pauses.is_empty() {
-                println!("\nActive pauses:");
+                println!("\nActive pauses{ignored}:");
                 for p in &pauses {
                     let rule_label = p.rule.as_deref().unwrap_or("(all non-locked)");
                     let session_label = p.session.as_deref().unwrap_or("(all sessions)");
@@ -465,8 +504,13 @@ fn run() -> i32 {
                     std::process::exit(1);
                 }
             };
-            let compiled = policy::load_merged_policy(&policy_path, &rules_path);
             let v = vault::try_load_vault();
+            let compiled = policy_signature::load_for_decision(
+                &policy_path,
+                &rules_path,
+                v.as_ref().map(vault::Vault::session_key),
+            )
+            .unwrap_or_else(|| policy::load_merged_policy(&policy_path, &rules_path));
             let mut call = match hook::parse_tool_call_input(input.clone(), adapter) {
                 Ok(call) => call,
                 Err(e) => {
@@ -518,10 +562,12 @@ fn run() -> i32 {
             Some(v) => {
                 let mut ok = true;
                 match vault::sign_policy(v.session_key(), &policy_path) {
-                    Ok(_) => println!(
-                        "Policy signed: {}",
-                        policy_path.with_extension("hmac").display()
-                    ),
+                    Ok(_) => {
+                        println!(
+                            "Policy signed: {}",
+                            policy_path.with_extension("hmac").display()
+                        );
+                    }
                     Err(e) => {
                         eprintln!("Error signing policy: {e}");
                         ok = false;
@@ -529,10 +575,12 @@ fn run() -> i32 {
                 }
                 if rules_path.exists() {
                     match vault::sign_policy(v.session_key(), &rules_path) {
-                        Ok(_) => println!(
-                            "Rules signed: {}",
-                            rules_path.with_extension("hmac").display()
-                        ),
+                        Ok(_) => {
+                            println!(
+                                "Rules signed: {}",
+                                rules_path.with_extension("hmac").display()
+                            );
+                        }
                         Err(e) => {
                             eprintln!("Error signing rules: {e}");
                             ok = false;
@@ -563,6 +611,18 @@ fn run() -> i32 {
                 1
             }
         },
+        Some(Command::SignPolicy { key }) => {
+            match policy_signature::sign(&key, &policy_path, &rules_path) {
+                Ok(public_key) => {
+                    println!("{}={public_key}", policy_signature::PUBKEY_ENV);
+                    0
+                }
+                Err(error) => {
+                    eprintln!("Error: {error}");
+                    1
+                }
+            }
+        }
         Some(Command::Unlock) => {
             if !vault::vault_exists() {
                 eprintln!("No vault found. Run: signet-eval setup");
@@ -581,11 +641,46 @@ fn run() -> i32 {
                 }
             }
         }
-        Some(Command::Validate { fix, dry_run }) => {
+        Some(Command::Validate {
+            fix,
+            dry_run,
+            signature_status,
+        }) => {
+            let verified = match policy_signature::verify(&policy_path, &rules_path) {
+                Some(Ok(files)) => {
+                    println!("Policy signature verification: active (passed)");
+                    let key = vault::cached_session_key();
+                    match files.verify_hmac(&policy_path, &rules_path, key.as_ref()) {
+                        Ok(()) if key.is_some() => println!("Policy HMAC verification: passed"),
+                        Ok(()) => {}
+                        Err(error) => {
+                            println!("Policy HMAC verification: failed");
+                            policy_signature::warn(error);
+                            return 1;
+                        }
+                    }
+                    Some(files)
+                }
+                Some(Err(error)) => {
+                    println!("Policy signature verification: active (failed)");
+                    policy_signature::warn(error.message());
+                    return 1;
+                }
+                None => {
+                    if signature_status {
+                        println!("Policy signature verification: inactive");
+                    }
+                    None
+                }
+            };
             let mut exit_code = 0;
             // Validate system policy
             println!("--- System policy: {} ---", policy_path.display());
-            match policy::load_policy_config(&policy_path) {
+            let system_config = match &verified {
+                Some(files) => policy::parse_policy_config(&files.system),
+                None => policy::load_policy_config(&policy_path),
+            };
+            match system_config {
                 Ok(mut config) => {
                     if fix {
                         let result = policy::fix_system_policy(&mut config);
@@ -600,6 +695,7 @@ fn run() -> i32 {
                                 match std::fs::write(&policy_path, &yaml) {
                                     Ok(_) => {
                                         println!("Policy written to {}", policy_path.display());
+                                        print_policy_resign_notice();
                                         if let Some(v) = vault::try_load_vault() {
                                             match vault::sign_policy(v.session_key(), &policy_path)
                                             {
@@ -651,9 +747,19 @@ fn run() -> i32 {
                 }
             }
             // Validate user rules (if file exists)
-            if rules_path.exists() {
+            let user_rules = match &verified {
+                Some(files) => match files.parse_rules() {
+                    Ok(rules) => rules,
+                    Err(_) => {
+                        eprintln!("ERROR: Invalid user rules YAML.");
+                        exit_code = 1;
+                        None
+                    }
+                },
+                None => rules_path.exists().then(|| policy::load_rules(&rules_path)),
+            };
+            if let Some(user_rules) = user_rules {
                 println!("\n--- User rules: {} ---", rules_path.display());
-                let user_rules = policy::load_rules(&rules_path);
                 if user_rules.is_empty() {
                     println!("No user rules (or parse error).");
                 } else {
@@ -748,6 +854,10 @@ fn run() -> i32 {
             rule,
             session,
         }) => {
+            if policy_signature::pinned() {
+                eprintln!("{PINNED_OVERRIDE}");
+                return 1;
+            }
             // 0 = indefinite, only allowed with --session
             if minutes == 0 && session.is_none() {
                 eprintln!("Indefinite pause (0) requires --session.");
@@ -859,6 +969,10 @@ fn run() -> i32 {
             0
         }
         Some(Command::Disable { session }) => {
+            if policy_signature::pinned() {
+                eprintln!("{PINNED_OVERRIDE}");
+                return 1;
+            }
             if let Some(ref s) = session {
                 vault::add_disabled_session(s);
                 println!("Policy enforcement FULLY disabled for session '{s}'.");
@@ -987,7 +1101,12 @@ fn run() -> i32 {
         },
         Some(Command::InjectTest { rule }) => {
             let v = vault::try_load_vault();
-            let compiled = policy::load_merged_policy(&policy_path, &rules_path);
+            let compiled = policy_signature::load_for_decision(
+                &policy_path,
+                &rules_path,
+                v.as_ref().map(vault::Vault::session_key),
+            )
+            .unwrap_or_else(|| policy::load_merged_policy(&policy_path, &rules_path));
             let target = compiled
                 .rules
                 .iter()

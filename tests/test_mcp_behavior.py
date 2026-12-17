@@ -188,6 +188,105 @@ class MCPBehavior(unittest.TestCase):
         self.assertIn('original-snapshot-marker', self.read(self.pol))
         self.assertIsNone(c.p.poll())
 
+    @unittest.skipIf(hasattr(os, 'geteuid') and os.geteuid() == 0, 'root ignores the read-only directory')
+    def test_failed_write_is_an_error_and_keeps_the_last_policy(self):
+        # A read-only policy directory (a signed, read-only deployment): the edit must fail as isError and leave
+        # both files byte-for-byte intact, not truncated
+        self.write_policy([SENTINEL])
+        before = (self.read(self.pol), self.read(self.rules))
+        os.chmod(self.sdir, 0o555)
+        self.addCleanup(os.chmod, self.sdir, 0o755)
+        c = self.start()
+        r = c.req('tools/call', {'name': 'signet_add_rule', 'arguments': {
+            'name': 'write_failure_probe', 'tool_pattern': '^Probe$', 'conditions': ['true'],
+            'action': 'DENY', 'reason': 'probe'}})
+        self.assertTrue(r.get('isError'), r)
+        text = '\n'.join(b.get('text', '') for b in r.get('content', []))
+        self.assertIn('Could not write', text)
+        self.assertNotIn('re-signed', text)
+        self.assertEqual((self.read(self.pol), self.read(self.rules)), before)
+        self.assertEqual(sorted(os.listdir(self.sdir)), ['policy.yaml', 'rules.yaml'])
+        self.assertIsNone(c.p.poll())
+
+    @unittest.skipIf(hasattr(os, 'geteuid') and os.geteuid() == 0, 'root ignores file modes')
+    def test_read_only_file_in_writable_directory_is_not_replaced(self):
+        # The atomic replace must not swap out a file the user can't write (a 0444 signed deployment)
+        self.write_policy([SENTINEL])
+        before = self.read(self.rules)
+        os.chmod(self.rules, 0o444)
+        self.addCleanup(os.chmod, self.rules, 0o644)
+        c = self.start()
+        r = c.req('tools/call', {'name': 'signet_add_rule', 'arguments': {
+            'name': 'write_failure_probe', 'tool_pattern': '^Probe$', 'conditions': ['true'],
+            'action': 'DENY', 'reason': 'probe'}})
+        self.assertTrue(r.get('isError'), r)
+        self.assertEqual(self.read(self.rules), before)
+        self.assertEqual(os.stat(self.rules).st_mode & 0o777, 0o444)
+        self.assertEqual(sorted(os.listdir(self.sdir)), ['policy.yaml', 'rules.yaml'])
+        self.assertIsNone(c.p.poll())
+
+    def test_linked_rules_file_updates_its_target(self):
+        # A rules.yaml kept elsewhere (dotfiles) and linked in: the edit lands in the target, the link stays
+        self.write_policy([SENTINEL])
+        real = os.path.join(self.tmp, 'dotfiles-rules.yaml')
+        open(real, 'w').close()
+        os.remove(self.rules)
+        os.symlink(real, self.rules)
+        c = self.start()
+        self.call(c, 'signet_add_rule', {
+            'name': 'linked_probe', 'tool_pattern': '^Probe$', 'conditions': ['true'],
+            'action': 'DENY', 'reason': 'probe'})
+        self.assertTrue(os.path.islink(self.rules))
+        self.assertIn('linked_probe', self.read(real))
+        self.assertIsNone(c.p.poll())
+
+    def test_link_to_a_missing_file_is_refused_and_kept(self):
+        self.write_policy([SENTINEL])
+        os.remove(self.rules)
+        missing = os.path.join(self.tmp, 'gone-rules.yaml')
+        os.symlink(missing, self.rules)
+        c = self.start()
+        r = c.req('tools/call', {'name': 'signet_add_rule', 'arguments': {
+            'name': 'dangling_probe', 'tool_pattern': '^Probe$', 'conditions': ['true'],
+            'action': 'DENY', 'reason': 'probe'}})
+        self.assertTrue(r.get('isError'), r)
+        self.assertTrue(os.path.islink(self.rules))
+        self.assertFalse(os.path.exists(missing))
+        self.assertIsNone(c.p.poll())
+
+    def test_hard_linked_rules_file_is_refused_and_read_back_unchanged(self):
+        # Another path to the same rules.yaml would keep serving the old rules after an atomic replace: refuse
+        self.write_policy([SENTINEL])
+        other = os.path.join(self.tmp, 'other-path-rules.yaml')
+        os.link(self.rules, other)
+        before = self.read(self.rules)
+        c = self.start()
+        r = c.req('tools/call', {'name': 'signet_add_rule', 'arguments': {
+            'name': 'hardlink_probe', 'tool_pattern': '^Probe$', 'conditions': ['true'],
+            'action': 'DENY', 'reason': 'probe'}})
+        self.assertTrue(r.get('isError'), r)
+        self.assertEqual((self.read(self.rules), self.read(other)), (before, before))
+        self.assertEqual(os.stat(self.rules).st_ino, os.stat(other).st_ino)
+        self.assertNotIn('hardlink_probe', self.call(c, 'signet_list_rules', {}))
+        self.assertIsNone(c.p.poll())
+
+    def test_new_rules_file_follows_the_umask(self):
+        # A rules.yaml the edit creates gets the mode a plain write would: 0666 less the umask
+        for mask, mode in ((0o077, 0o600), (0o022, 0o644)):
+            with self.subTest(umask=oct(mask)):
+                self.write_policy([SENTINEL])
+                os.remove(self.rules)
+                old = os.umask(mask)
+                try:
+                    c = self.start()
+                finally:
+                    os.umask(old)
+                self.call(c, 'signet_add_rule', {
+                    'name': 'umask_probe_%o' % mask, 'tool_pattern': '^Probe$', 'conditions': ['true'],
+                    'action': 'DENY', 'reason': 'probe'})
+                self.assertEqual(os.stat(self.rules).st_mode & 0o777, mode)
+                c.close()
+
 
 if __name__ == '__main__':
     unittest.main()
