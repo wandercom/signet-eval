@@ -1579,12 +1579,14 @@ fn cached_master_key() -> Option<[u8; KEY_LEN]> {
     Some(master_key)
 }
 
+/// Serializes every test that points SIGNET_DIR (process-wide) at its own vault, across modules.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
+    use super::TEST_ENV_LOCK as ENV_LOCK;
     use super::*;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn clear_session_env() {
         for key in [

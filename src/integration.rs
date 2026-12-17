@@ -94,10 +94,10 @@ fn effective(
                         VerificationError::IntegrityFailure(_) => "policy_integrity_failed",
                     }
                 })?;
-            validate_policy_source(&files.system, false)?;
+            validate_policy_source(&files.system, false, true)?;
             if let Some(rules) = &files.rules {
                 let rules = std::str::from_utf8(rules).map_err(|_| "policy_invalid")?;
-                validate_policy_source(rules, true)?;
+                validate_policy_source(rules, true, true)?;
             }
             files.compile().map_err(|_| "policy_invalid")?
         }
@@ -131,15 +131,16 @@ fn load_legacy_policy(
     for path in [policy_path, rules_path] {
         if path.exists() {
             let raw = std::fs::read_to_string(path).map_err(|_| "policy_unreadable")?;
-            validate_policy_source(&raw, path != policy_path)?;
+            validate_policy_source(&raw, path != policy_path, false)?;
         }
     }
     Ok(policy::load_merged_policy(policy_path, rules_path))
 }
 
-/// `user_rules` false: the system policy, validated as `sign-policy` and `validate` do (`validate_system_policy`,
-/// which ignores retired rules the loader drops). true: user rules (a list or a full config), validated as rules.
-fn validate_policy_source(raw: &str, user_rules: bool) -> Result<(), &'static str> {
+/// `user_rules`: user rules (a list or a full config) rather than the system policy. `pinned`: a signed policy, whose
+/// system file is validated as `sign-policy` and `validate` do (`validate_system_policy`, which ignores retired rules
+/// the loader drops), so the three agree. Unpinned admission keeps its existing validation.
+fn validate_policy_source(raw: &str, user_rules: bool, pinned: bool) -> Result<(), &'static str> {
     let parsed = match serde_yaml::from_str::<policy::PolicyConfig>(raw) {
         Ok(config) => config,
         Err(_) if user_rules => policy::PolicyConfig {
@@ -149,10 +150,10 @@ fn validate_policy_source(raw: &str, user_rules: bool) -> Result<(), &'static st
         },
         Err(_) => return Err("policy_invalid"),
     };
-    let diagnostics = if user_rules {
-        policy::validate_policy(&parsed)
-    } else {
+    let diagnostics = if pinned && !user_rules {
         policy::validate_system_policy(&parsed)
+    } else {
+        policy::validate_policy(&parsed)
     };
     if diagnostics
         .iter()

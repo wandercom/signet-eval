@@ -3730,7 +3730,8 @@ mod gate_ensure_tests {
 
     #[test]
     fn test_gate_with_vault() {
-        // Single test to avoid SIGNET_DIR env var races between parallel tests
+        // SIGNET_DIR is process-wide: hold the lock every vault test shares
+        let _guard = crate::vault::TEST_ENV_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("SIGNET_DIR", dir.path());
         let vault = crate::vault::setup_vault("testpass").unwrap();

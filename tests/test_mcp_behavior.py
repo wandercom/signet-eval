@@ -208,6 +208,38 @@ class MCPBehavior(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.sdir)), ['policy.yaml', 'rules.yaml'])
         self.assertIsNone(c.p.poll())
 
+    @unittest.skipIf(hasattr(os, 'geteuid') and os.geteuid() == 0, 'root ignores file modes')
+    def test_read_only_file_in_writable_directory_is_not_replaced(self):
+        # The atomic replace must not swap out a file the user can't write (a 0444 signed deployment)
+        self.write_policy([SENTINEL])
+        before = self.read(self.rules)
+        os.chmod(self.rules, 0o444)
+        self.addCleanup(os.chmod, self.rules, 0o644)
+        c = self.start()
+        r = c.req('tools/call', {'name': 'signet_add_rule', 'arguments': {
+            'name': 'write_failure_probe', 'tool_pattern': '^Probe$', 'conditions': ['true'],
+            'action': 'DENY', 'reason': 'probe'}})
+        self.assertTrue(r.get('isError'), r)
+        self.assertEqual(self.read(self.rules), before)
+        self.assertEqual(os.stat(self.rules).st_mode & 0o777, 0o444)
+        self.assertEqual(sorted(os.listdir(self.sdir)), ['policy.yaml', 'rules.yaml'])
+        self.assertIsNone(c.p.poll())
+
+    def test_linked_rules_file_updates_its_target(self):
+        # A rules.yaml kept elsewhere (dotfiles) and linked in: the edit lands in the target, the link stays
+        self.write_policy([SENTINEL])
+        real = os.path.join(self.tmp, 'dotfiles-rules.yaml')
+        open(real, 'w').close()
+        os.remove(self.rules)
+        os.symlink(real, self.rules)
+        c = self.start()
+        self.call(c, 'signet_add_rule', {
+            'name': 'linked_probe', 'tool_pattern': '^Probe$', 'conditions': ['true'],
+            'action': 'DENY', 'reason': 'probe'})
+        self.assertTrue(os.path.islink(self.rules))
+        self.assertIn('linked_probe', self.read(real))
+        self.assertIsNone(c.p.poll())
+
 
 if __name__ == '__main__':
     unittest.main()
