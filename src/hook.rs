@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use wait_timeout::ChildExt;
@@ -564,22 +565,18 @@ pub(crate) fn evaluate_preflight_constraint(
     None
 }
 
-pub fn run_hook_with_adapter(
-    policy: &CompiledPolicy,
-    vault: Option<&Vault>,
-    adapter: HookAdapter,
-) -> i32 {
+fn read_active_hook_input(adapter: HookAdapter) -> Option<Value> {
     let mut input = String::new();
     if io::stdin().read_to_string(&mut input).is_err() {
         emit_deny(adapter, HookEvent::PreToolUse, "Failed to read stdin");
-        return 0;
+        return None;
     }
 
     let raw_input: Value = match serde_json::from_str(&input) {
         Ok(v) => v,
         Err(_) => {
             emit_deny(adapter, HookEvent::PreToolUse, "Malformed hook input");
-            return 0;
+            return None;
         }
     };
     install_hook_session(&raw_input);
@@ -587,15 +584,44 @@ pub fn run_hook_with_adapter(
     // Full disable — bypass everything silently (global or session-scoped)
     if crate::vault::is_disabled_file() || crate::vault::is_session_disabled() {
         emit_allow(adapter, HookEvent::PreToolUse);
-        return 0;
+        return None;
     }
+    Some(raw_input)
+}
 
-    let event = adapter.event_name(
-        raw_input
+fn input_event(adapter: HookAdapter, input: &Value) -> HookEvent {
+    adapter.event_name(
+        input
             .get("hook_event_name")
-            .or_else(|| raw_input.get("hookEventName"))
+            .or_else(|| input.get("hookEventName"))
             .and_then(|value| value.as_str()),
+    )
+}
+
+pub fn deny_policy_integrity(adapter: HookAdapter, path: &Path) -> i32 {
+    let Some(raw_input) = read_active_hook_input(adapter) else {
+        return 0;
+    };
+    let absolute_path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let reason = format!(
+        "Policy integrity check failed for {}. Review this file and re-sign it from your own terminal with `{} sign`.",
+        absolute_path.display(),
+        env!("CARGO_BIN_NAME"),
     );
+    eprintln!("{}", crate::redaction::text(&reason));
+    emit_deny(adapter, input_event(adapter, &raw_input), &reason);
+    0
+}
+
+pub fn run_hook_with_adapter(
+    policy: &CompiledPolicy,
+    vault: Option<&Vault>,
+    adapter: HookAdapter,
+) -> i32 {
+    let Some(raw_input) = read_active_hook_input(adapter) else {
+        return 0;
+    };
+    let event = input_event(adapter, &raw_input);
 
     let envelope_cwd = raw_input
         .get("cwd")

@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 ### Fixed
+- Hooks deny tool calls when a loaded vault detects a missing or mismatched
+  signature for `policy.yaml` or `rules.yaml`. The denial names the file and
+  directs the operator to review and re-sign it from their own terminal.
+- MCP policy edits return errors for failed saves or signing and report when
+  an edit was saved but left unsigned. Explicit MCP signing reports failures
+  as errors too.
 - The locked `require_kindex_engagement_before_edits` prerequisite now also counts a Factory lane's own Kindex server (`mcp__lane-kindex__tag_start`, `..._tag_resume`, `..._search`, `..._context`, `..._ask`) and Cursor's Claude-compatible names for Kindex's tag tools (`MCP:tag_start`, `MCP:tag_resume`, which carry no server name). A Cursor lane that started its Kindex tag could otherwise never edit. Generic names such as `MCP:search` still do not count.
 
 ### Added

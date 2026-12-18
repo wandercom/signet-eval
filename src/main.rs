@@ -193,22 +193,17 @@ fn run() -> i32 {
         }
         None | Some(Command::Eval) => {
             let v = vault::try_load_vault();
-            // If vault exists, verify HMAC for both policy files — tampered files fall back to safe defaults.
-            // Without vault, files are loaded as-is (no cryptographic verification).
-            // HMAC (requires vault setup) is the real integrity guarantee.
+            // Verify existing policy files when the vault key is available.
             if let Some(ref vault) = v {
-                if !vault::verify_policy_integrity(vault.session_key(), &policy_path) {
-                    eprintln!("WARNING: Policy integrity check failed. Using safe defaults.");
-                    let compiled = policy::default_policy();
-                    return hook::run_hook_with_adapter(&compiled, Some(vault), adapter);
+                if policy_path.exists()
+                    && !vault::verify_policy_integrity(vault.session_key(), &policy_path)
+                {
+                    return hook::deny_policy_integrity(adapter, &policy_path);
                 }
-                // Verify rules.yaml HMAC if the file exists
                 if rules_path.exists()
                     && !vault::verify_policy_integrity(vault.session_key(), &rules_path)
                 {
-                    eprintln!("WARNING: User rules integrity check failed. Using safe defaults.");
-                    let compiled = policy::default_policy();
-                    return hook::run_hook_with_adapter(&compiled, Some(vault), adapter);
+                    return hook::deny_policy_integrity(adapter, &rules_path);
                 }
             }
             let compiled = policy::load_merged_policy(&policy_path, &rules_path);

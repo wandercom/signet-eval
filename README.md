@@ -461,10 +461,13 @@ signet-eval ships with locked rules that prevent an AI agent from disabling its 
 These rules are:
 - **Locked** — MCP tools refuse to remove, edit, or reorder them
 - **Position-protected** — Unlocked rules cannot be reordered above locked rules (first-match-wins)
-- **Hardcoded in defaults** — If the policy file is corrupted or missing, the binary falls back to hardcoded defaults that include self-protection
+- **Hardcoded in defaults** — Missing system policy and YAML parse errors use hardcoded defaults that include self-protection
 - **Version-reconciled** — Current compiled defaults overlay stale system-policy snapshots by rule name, so an upgrade does not require rerunning `init`
 - **Reserved-name reconciled** — Built-in rule names are owned by the binary; host-specific system rules must use distinct names, while user rules remain the supported override layer for unlocked defaults
-- **HMAC-backed** — Direct file edits break the policy signature, triggering fallback to safe defaults
+- **HMAC-backed** — When the vault key is loaded, the hook denies tool calls if
+  an existing `policy.yaml` or `rules.yaml` has a missing or mismatched signature.
+  The denial names the file. Review it and re-sign it from your own terminal
+  with the [sign command](#all-commands).
 
 ## MCP Management Server
 
@@ -494,7 +497,10 @@ claude mcp add --scope user --transport stdio signet -- signet-eval serve
 | `signet_sign_policy` | HMAC-sign the policy file |
 | `signet_reset_session` | Clear spending counters |
 
-All mutating operations auto-sign the policy when the vault is available.
+MCP policy edits auto-sign the file they save when a vault is configured. If
+saving or signing fails, the tool returns an MCP error and says whether the edit
+was saved. For a saved but unsigned edit, review the named file and re-sign it
+from your own terminal with the [sign command](#all-commands).
 
 ## MCP Proxy
 
