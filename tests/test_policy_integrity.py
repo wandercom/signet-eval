@@ -1,0 +1,712 @@
+#!/usr/bin/env python3
+"""Independent acceptance tests for fail-closed policy HMAC integrity.
+
+Oracle: Factory tester brief fail-closed-integrity items H1-H5 and M1-M4,
+plus public adapter deny shapes from tests/integration_hook.rs and the MCP
+stdio contract in tests/test_mcp_behavior.py.
+
+Each test uses a disposable HOME and SIGNET_DIR. The suite never reads the
+contributor's home policy directory, live credentials, or an installed binary.
+"""
+import json
+import os
+import pty
+import queue
+import select
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+
+BIN = os.environ.get('_'.join(('SIGNET', 'EVAL', 'BINARY')), '')
+BIN_NAME = os.path.basename(BIN) if BIN else 'eval-bin'
+SIGN_CMD = '%s sign' % BIN_NAME
+PASSPHRASE = 'vault-secret-99'
+HOOK_TIMEOUT = 20
+SETUP_TIMEOUT = 60
+MCP_TIMEOUT = 30
+POLICY = 'version: 1\ndefault_action: ALLOW\nrules: []\n'
+USER_DENY_REASON = 'user-rule-deny-marker'
+USER_DENY_TOKEN = 'integrity-probe-deny'
+USER_RULES = (
+    '- name: integrity_user_deny\n'
+    '  tool_pattern: "^Bash$"\n'
+    '  conditions: ["contains(parameters, \'%s\')"]\n'
+    '  action: DENY\n'
+    '  reason: "%s"\n' % (USER_DENY_TOKEN, USER_DENY_REASON)
+)
+LIMIT_RULE = 'limit_books_12'
+BENIGN_CMD = 'ls -la /tmp'
+DENY_CMD = 'echo %s' % USER_DENY_TOKEN
+DEFAULT_DENY_CMD = 'mkfs.ext4 /dev/disk-integrity-probe'
+
+# Adapter deny shapes from tests/integration_hook.rs.
+ADAPTERS = (
+    ('claude', (), 'claude'),
+    ('codex', ('--adapter', 'codex'), 'codex'),
+    ('codex-permission', ('--adapter', 'codex-permission'), 'codex-permission'),
+    ('antigravity', ('--adapter', 'antigravity'), 'antigravity'),
+)
+
+
+def claude_payload(command):
+    return {
+        'hook_event_name': 'PreToolUse',
+        'tool_name': 'Bash',
+        'tool_input': {'command': command},
+        'session_id': 'integrity-session',
+        'cwd': '/tmp',
+    }
+
+
+def adapter_payload(kind, command):
+    if kind == 'claude':
+        return claude_payload(command)
+    if kind == 'codex':
+        body = claude_payload(command)
+        body['hook_event_name'] = 'PreToolUse'
+        return body
+    if kind == 'codex-permission':
+        body = claude_payload(command)
+        body['hook_event_name'] = 'PermissionRequest'
+        return body
+    if kind == 'antigravity':
+        return {
+            'toolCall': {
+                'name': 'run_command',
+                'args': {'CommandLine': command, 'Cwd': '/tmp'},
+            },
+            'stepIdx': 1,
+            'conversationId': 'integrity-conversation',
+            'workspacePaths': ['/tmp'],
+            'transcriptPath': '/tmp/transcript.jsonl',
+            'artifactDirectoryPath': '/tmp/artifacts',
+        }
+    raise AssertionError('unknown adapter %s' % kind)
+
+
+def purchase_payload(amount):
+    return {
+        'hook_event_name': 'PreToolUse',
+        'tool_name': 'purchase',
+        'tool_input': {'category': 'books', 'amount': amount},
+        'session_id': 'integrity-session',
+        'cwd': '/tmp',
+    }
+
+
+def stop_process(proc):
+    if proc.poll() is not None:
+        return
+    proc.send_signal(signal.SIGTERM)
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=5)
+
+
+class MCPClient:
+    """JSON-RPC stdio client in the style of tests/test_mcp_behavior.py."""
+
+    def __init__(self, env, cwd):
+        self.p = subprocess.Popen(
+            [BIN, 'serve'],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            cwd=cwd,
+        )
+        self.q, self.err, self.n = queue.Queue(), [], 0
+        threading.Thread(target=self._rd, daemon=True).start()
+        threading.Thread(target=lambda: self.err.extend(self.p.stderr), daemon=True).start()
+
+    def _rd(self):
+        for line in self.p.stdout:
+            self.q.put(line)
+        self.q.put(None)
+
+    def send(self, msg):
+        self.p.stdin.write((json.dumps(msg) + '\n').encode())
+        self.p.stdin.flush()
+
+    def req(self, method, params):
+        self.n += 1
+        i = self.n
+        self.send({'jsonrpc': '2.0', 'id': i, 'method': method, 'params': params})
+        end = time.monotonic() + MCP_TIMEOUT
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                raise AssertionError('timeout waiting for response to %s' % method)
+            try:
+                line = self.q.get(timeout=left)
+            except queue.Empty:
+                continue
+            if line is None:
+                raise AssertionError('server exited early: %r' % b''.join(self.err)[-2000:])
+            line = line.strip()
+            if not line:
+                continue
+            m = json.loads(line)
+            if 'method' in m or m.get('id') != i:
+                continue
+            if m.get('jsonrpc') != '2.0':
+                raise AssertionError(m)
+            if 'error' in m:
+                raise AssertionError('%s error: %r' % (method, m['error']))
+            if not isinstance(m.get('result'), dict):
+                raise AssertionError(m)
+            return m['result']
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.p.wait(timeout=5)
+        except Exception:
+            stop_process(self.p)
+        for f in (self.p.stdout, self.p.stderr):
+            try:
+                f.close()
+            except Exception:
+                pass
+
+
+class PolicyIntegrity(unittest.TestCase):
+    def setUp(self):
+        self.assertTrue(
+            os.path.isabs(BIN) and os.access(BIN, os.X_OK),
+            'binary path env var must be an absolute executable path',
+        )
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='policy-integrity-'))
+        self.addCleanup(self._cleanup_tmp)
+        self.home = os.path.join(self.tmp, 'home')
+        self.sdir = os.path.join(self.tmp, 'policy')
+        self.cwd = os.path.join(self.tmp, 'work')
+        for d in (self.home, self.sdir, self.cwd):
+            os.makedirs(d)
+        self.policy = os.path.join(self.sdir, 'policy.yaml')
+        self.rules = os.path.join(self.sdir, 'rules.yaml')
+        self.policy_hmac = os.path.join(self.sdir, 'policy.hmac')
+        self.rules_hmac = os.path.join(self.sdir, 'rules.hmac')
+        self.session_key = os.path.join(self.sdir, '.session_key')
+        self.vault_meta = os.path.join(self.sdir, 'vault.meta')
+        self.env = {
+            'HOME': self.home,
+            'SIGNET_DIR': self.sdir,
+            'PATH': '/usr/bin:/bin',
+            'TMPDIR': self.tmp,
+            'TERM': 'dumb',
+            'LANG': 'C',
+        }
+
+    def _cleanup_tmp(self):
+        try:
+            os.chmod(self.sdir, 0o755)
+        except OSError:
+            pass
+        shutil.rmtree(self.tmp, True)
+
+    def write(self, path, data):
+        with open(path, 'w') as f:
+            f.write(data)
+
+    def read_bytes(self, path):
+        with open(path, 'rb') as f:
+            return f.read()
+
+    def read_text(self, path):
+        with open(path) as f:
+            return f.read()
+
+    def write_unsigned_policy(self, rules=None):
+        self.write(self.policy, POLICY)
+        if rules is None:
+            if os.path.lexists(self.rules):
+                os.remove(self.rules)
+        else:
+            self.write(self.rules, rules)
+
+    def cli_args(self, extra, include_rules_path=True):
+        args = [BIN, '--policy-path', self.policy]
+        if include_rules_path:
+            args.extend(['--rules-path', self.rules])
+        args.extend(extra)
+        return args
+
+    def run_cli(self, extra, timeout=HOOK_TIMEOUT, include_rules_path=True):
+        return subprocess.run(
+            self.cli_args(extra, include_rules_path=include_rules_path),
+            cwd=self.cwd,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def run_with_tty(self, extra, replies, timeout=SETUP_TIMEOUT):
+        argv = self.cli_args(extra)
+        pid, master = pty.fork()
+        if pid == 0:
+            try:
+                os.chdir(self.cwd)
+                os.execve(BIN, argv, self.env)
+            except Exception:
+                os._exit(127)
+        output = b''
+        sent = 0
+        deadline = time.monotonic() + timeout
+        status = None
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    os.close(master)
+                    master = None
+                    try:
+                        os.waitpid(pid, 0)
+                    except ChildProcessError:
+                        pass
+                    raise AssertionError(
+                        'timeout driving %s under pty; output=%r' % (extra, output[-500:])
+                    )
+                ready, _, _ = select.select([master], [], [], min(remaining, 0.5))
+                if master in ready:
+                    try:
+                        chunk = os.read(master, 1024)
+                    except OSError:
+                        chunk = b''
+                    if not chunk:
+                        break
+                    output += chunk
+                    lowered = output.lower()
+                    if sent < len(replies) and b'passphrase' in lowered:
+                        prompts = lowered.count(b'passphrase')
+                        while sent < len(replies) and sent < prompts:
+                            os.write(master, (replies[sent] + '\n').encode())
+                            sent += 1
+                waited = os.waitpid(pid, os.WNOHANG)
+                if waited[0] == pid:
+                    status = waited[1]
+                    while True:
+                        drain, _, _ = select.select([master], [], [], 0)
+                        if master not in drain:
+                            break
+                        try:
+                            chunk = os.read(master, 1024)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        output += chunk
+                    break
+            if status is None:
+                _, status = os.waitpid(pid, 0)
+        finally:
+            if master is not None:
+                try:
+                    os.close(master)
+                except OSError:
+                    pass
+        code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
+        text = output.decode('utf-8', 'replace')
+        self.assertEqual(
+            sent,
+            len(replies),
+            'did not observe %d passphrase prompts: %r' % (len(replies), text[-500:]),
+        )
+        return text, code
+
+    def setup_vault(self):
+        text, code = self.run_with_tty(['setup'], [PASSPHRASE, PASSPHRASE])
+        self.assertEqual(code, 0, 'setup failed: %s' % text[-500:])
+        self.assertTrue(os.path.isfile(self.vault_meta), 'setup did not write vault.meta')
+        # Spec H1 requires an unlocked session. unlock refreshes it if setup left it locked.
+        unlock_text, unlock_code = self.run_with_tty(['unlock'], [PASSPHRASE])
+        self.assertEqual(unlock_code, 0, 'unlock failed: %s' % unlock_text[-500:])
+
+    def sign_policy(self, include_rules_path=True):
+        r = self.run_cli(['sign'], timeout=SETUP_TIMEOUT, include_rules_path=include_rules_path)
+        self.assertEqual(r.returncode, 0, 'sign failed: %s%s' % (r.stdout, r.stderr))
+        self.assertTrue(os.path.isfile(self.policy_hmac), 'sign did not write policy.hmac')
+
+    def prepare_signed(self, rules=USER_RULES, with_rules_file=True):
+        self.write_unsigned_policy(rules if with_rules_file else None)
+        self.setup_vault()
+        self.sign_policy(include_rules_path=with_rules_file)
+        if with_rules_file:
+            self.assertTrue(os.path.isfile(self.rules_hmac), 'sign did not write rules.hmac')
+
+    def hook(self, payload, extra_args=()):
+        args = self.cli_args(list(extra_args))
+        r = subprocess.run(
+            args,
+            input=json.dumps(payload),
+            cwd=self.cwd,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=HOOK_TIMEOUT,
+        )
+        self.assertEqual(r.returncode, 0, 'hook exit %s stderr=%s' % (r.returncode, r.stderr[-300:]))
+        return r.stdout
+
+    def parse_json(self, stdout):
+        trimmed = stdout.strip()
+        self.assertTrue(trimmed, 'expected JSON deny/allow output, got empty stdout')
+        return json.loads(trimmed)
+
+    def decision_and_reason(self, kind, stdout):
+        if kind == 'codex' and stdout.strip() == '':
+            return 'allow', ''
+        data = self.parse_json(stdout)
+        if kind in ('claude', 'codex'):
+            hso = data['hookSpecificOutput']
+            return hso.get('permissionDecision'), hso.get('permissionDecisionReason') or ''
+        if kind == 'codex-permission':
+            hso = data['hookSpecificOutput']
+            decision = hso.get('decision') or {}
+            return decision.get('behavior'), decision.get('message') or ''
+        if kind == 'antigravity':
+            return data.get('decision'), data.get('reason') or ''
+        raise AssertionError(kind)
+
+    def assert_allowed(self, kind, stdout):
+        decision, _ = self.decision_and_reason(kind, stdout)
+        self.assertEqual(decision, 'allow', 'expected allow for %s, got %r' % (kind, stdout))
+
+    def assert_integrity_deny(self, kind, stdout, failed_path):
+        decision, reason = self.decision_and_reason(kind, stdout)
+        self.assertEqual(decision, 'deny', 'expected deny for %s, got %r' % (kind, stdout))
+        self.assertIn(
+            failed_path,
+            reason,
+            'deny reason missing absolute path %s: %r' % (failed_path, reason),
+        )
+        self.assertIn(
+            SIGN_CMD,
+            reason,
+            'deny reason missing re-sign command %r: %r' % (SIGN_CMD, reason),
+        )
+        self.assertNotIn(USER_DENY_REASON, reason)
+
+    def assert_user_deny(self, kind, stdout):
+        decision, reason = self.decision_and_reason(kind, stdout)
+        self.assertEqual(decision, 'deny', stdout)
+        self.assertIn(USER_DENY_REASON, reason, reason)
+        self.assertNotIn(SIGN_CMD, reason, 'user-rule deny used the integrity reason: %r' % reason)
+
+    def snapshot_integrity_files(self, *paths):
+        snap = {}
+        for path in paths:
+            if os.path.isdir(path):
+                snap[path] = ('dir', tuple(sorted(os.listdir(path))))
+            elif os.path.lexists(path):
+                snap[path] = ('file', self.read_bytes(path))
+            else:
+                snap[path] = ('absent', None)
+        return snap
+
+    def assert_unchanged(self, snap):
+        for path, (kind, value) in snap.items():
+            if kind == 'absent':
+                self.assertFalse(os.path.lexists(path), '%s was created' % path)
+            elif kind == 'dir':
+                self.assertTrue(os.path.isdir(path), '%s is no longer a directory' % path)
+                self.assertEqual(tuple(sorted(os.listdir(path))), value)
+            else:
+                self.assertTrue(os.path.isfile(path), '%s disappeared' % path)
+                self.assertEqual(self.read_bytes(path), value, '%s bytes changed' % path)
+
+    def start_mcp(self):
+        client = MCPClient(self.env, self.cwd)
+        self.addCleanup(client.close)
+        result = client.req(
+            'initialize',
+            {
+                'protocolVersion': '2024-11-05',
+                'capabilities': {},
+                'clientInfo': {'name': 'integrity-test', 'version': '1'},
+            },
+        )
+        self.assertIn('protocolVersion', result)
+        client.send({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
+        return client
+
+    def mcp_call(self, client, name, args):
+        return client.req('tools/call', {'name': name, 'arguments': args})
+
+    def mcp_text(self, result):
+        content = result.get('content') or []
+        parts = []
+        for block in content:
+            if isinstance(block, dict) and isinstance(block.get('text'), str):
+                parts.append(block['text'])
+        return '\n'.join(parts)
+
+    def yaml_blob(self):
+        parts = []
+        for path in (self.policy, self.rules):
+            if os.path.isfile(path):
+                parts.append(self.read_text(path))
+        return '\n'.join(parts)
+
+    # --- H5 positive controls -------------------------------------------------
+
+    def test_h5_no_vault_unsigned_files_are_evaluated(self):
+        """H5: without a vault, unsigned policy.yaml/rules.yaml evaluate normally.
+
+        Falsifier: unsigned files are treated as an integrity failure and a
+        benign ls is denied, or the user DENY rule is ignored.
+        cites: task.txt H5
+        """
+        self.write_unsigned_policy(USER_RULES)
+        allowed = self.hook(claude_payload(BENIGN_CMD))
+        self.assert_allowed('claude', allowed)
+        denied = self.hook(claude_payload(DENY_CMD))
+        self.assert_user_deny('claude', denied)
+
+    def test_h5_valid_signatures_allow_benign_and_honor_user_deny(self):
+        """H5: valid signatures allow a benign call; a rules.yaml DENY uses its reason.
+
+        Falsifier: a correctly signed tree is denied as an integrity failure, or
+        the user DENY is replaced by the integrity reason.
+        cites: task.txt H5
+        """
+        self.prepare_signed()
+        for kind, extra, shape in ADAPTERS:
+            with self.subTest(adapter=kind, case='allow'):
+                out = self.hook(adapter_payload(shape, BENIGN_CMD), extra)
+                self.assert_allowed(shape, out)
+            with self.subTest(adapter=kind, case='user-deny'):
+                out = self.hook(adapter_payload(shape, DENY_CMD), extra)
+                self.assert_user_deny(shape, out)
+
+    def test_h5_vault_signed_policy_without_rules_yaml(self):
+        """H5: vault present, no rules.yaml, signed policy.yaml evaluates normally.
+
+        Falsifier: missing rules.yaml is treated as an integrity failure.
+        cites: task.txt H5
+        """
+        self.prepare_signed(with_rules_file=False)
+        self.assertFalse(os.path.lexists(self.rules), 'fixture still has rules.yaml')
+        out = self.hook(claude_payload(BENIGN_CMD))
+        self.assert_allowed('claude', out)
+
+    # --- H1-H4 hook fail-closed ----------------------------------------------
+
+    def _deny_every_adapter(self, failed_path):
+        for kind, extra, shape in ADAPTERS:
+            with self.subTest(adapter=kind, call='benign'):
+                out = self.hook(adapter_payload(shape, BENIGN_CMD), extra)
+                self.assert_integrity_deny(shape, out, failed_path)
+            with self.subTest(adapter=kind, call='would-deny'):
+                # Default policy denies mkfs; integrity failure must still surface
+                # the integrity reason, not a later rule match.
+                out = self.hook(adapter_payload(shape, DEFAULT_DENY_CMD), extra)
+                self.assert_integrity_deny(shape, out, failed_path)
+
+    def test_h1_h3_h4_tampered_policy_is_denied_and_not_repaired(self):
+        """H1/H3/H4: tampered policy.yaml denies every call, names the file and
+        the re-sign command, and leaves file bytes unchanged across a second call.
+
+        Falsifier: a tampered policy still allows ls, omits the path or the
+        re-sign command, or the hook rewrites policy.yaml / policy.hmac.
+        cites: task.txt H1 H3 H4
+        """
+        self.prepare_signed()
+        self.assert_allowed('claude', self.hook(claude_payload(BENIGN_CMD)))
+        with open(self.policy, 'a') as f:
+            f.write('\n# tampered-after-sign\n')
+        snap = self.snapshot_integrity_files(
+            self.policy, self.policy_hmac, self.rules, self.rules_hmac
+        )
+        self._deny_every_adapter(self.policy)
+        self.assert_unchanged(snap)
+        again = self.hook(claude_payload(BENIGN_CMD))
+        self.assert_integrity_deny('claude', again, self.policy)
+        self.assert_unchanged(snap)
+
+    def test_h1_removed_policy_sidecar_is_denied(self):
+        """H1: removing policy.hmac after signing denies an otherwise-allowed call.
+
+        Falsifier: a missing policy sidecar still allows ls.
+        cites: task.txt H1
+        """
+        self.prepare_signed()
+        os.remove(self.policy_hmac)
+        snap = self.snapshot_integrity_files(self.policy, self.policy_hmac)
+        self._deny_every_adapter(self.policy)
+        self.assert_unchanged(snap)
+
+    def test_h2_h3_h4_tampered_rules_are_denied_and_not_repaired(self):
+        """H2/H3/H4: policy.yaml verifies, tampered rules.yaml denies every call.
+
+        Falsifier: tampered user rules are evaluated or ignored and ls is allowed.
+        cites: task.txt H2 H3 H4
+        """
+        self.prepare_signed()
+        self.assert_allowed('claude', self.hook(claude_payload(BENIGN_CMD)))
+        with open(self.rules, 'a') as f:
+            f.write('\n# tampered-rules\n')
+        snap = self.snapshot_integrity_files(
+            self.policy, self.policy_hmac, self.rules, self.rules_hmac
+        )
+        self._deny_every_adapter(self.rules)
+        self.assert_unchanged(snap)
+        again = self.hook(claude_payload(BENIGN_CMD))
+        self.assert_integrity_deny('claude', again, self.rules)
+        self.assert_unchanged(snap)
+
+    def test_h2_unsigned_rules_are_denied(self):
+        """H2: policy.yaml verifies, rules.yaml exists but is unsigned.
+
+        Falsifier: an unsigned rules.yaml is loaded and ls is allowed.
+        cites: task.txt H2
+        """
+        self.prepare_signed()
+        os.remove(self.rules_hmac)
+        snap = self.snapshot_integrity_files(
+            self.rules, self.rules_hmac, self.policy, self.policy_hmac
+        )
+        self._deny_every_adapter(self.rules)
+        self.assert_unchanged(snap)
+
+    # --- M1-M4 MCP mutation / signing errors ---------------------------------
+
+    def test_m1_yaml_write_failure_is_error_and_not_saved(self):
+        """M1: a mutating tool whose YAML write fails returns isError and says
+        the change was not saved.
+
+        Falsifier: the tool reports success, or isError is false, after the
+        policy directory is made unwritable.
+        cites: task.txt M1
+        """
+        self.write_unsigned_policy('')
+        before = self.yaml_blob()
+        client = self.start_mcp()
+        os.chmod(self.sdir, 0o555)
+        result = self.mcp_call(
+            client, 'signet_set_limit', {'category': 'books', 'max_amount': 12}
+        )
+        self.assertTrue(result.get('isError', False), result)
+        text = self.mcp_text(result).lower()
+        self.assertIn('not saved', text, self.mcp_text(result))
+        os.chmod(self.sdir, 0o755)
+        self.assertEqual(self.yaml_blob(), before)
+        self.assertNotIn(LIMIT_RULE, self.yaml_blob())
+
+    def test_m2_sidecar_directory_reports_saved_but_not_signed(self):
+        """M2: YAML write succeeds, sidecar path is a directory, isError names
+        the saved-but-unsigned file.
+
+        Falsifier: mutation reports success even though the HMAC sidecar cannot
+        be written.
+        cites: task.txt M2
+        """
+        self.prepare_signed(rules='')
+        client = self.start_mcp()
+        for path in (self.policy_hmac, self.rules_hmac):
+            if os.path.lexists(path):
+                os.remove(path)
+            os.mkdir(path)
+        result = self.mcp_call(
+            client, 'signet_set_limit', {'category': 'books', 'max_amount': 12}
+        )
+        self.assertTrue(result.get('isError', False), result)
+        text = self.mcp_text(result)
+        lowered = text.lower()
+        self.assertIn('saved', lowered, text)
+        self.assertIn('not signed', lowered, text)
+        blob = self.yaml_blob()
+        self.assertIn(LIMIT_RULE, blob, 'edit was not saved to policy/rules YAML')
+        named = [
+            name
+            for name in ('policy.yaml', 'rules.yaml', self.policy, self.rules)
+            if name in text
+        ]
+        self.assertTrue(named, 'error text does not name the unsigned file: %r' % text)
+
+    def test_m2_missing_session_key_reports_saved_but_not_signed(self):
+        """M2: removing .session_key while vault.meta stays makes signing fail.
+
+        Falsifier: mutation reports success after the cached session key is gone.
+        cites: task.txt M2
+        """
+        self.prepare_signed(rules='')
+        self.assertTrue(
+            os.path.isfile(self.session_key),
+            'setup/unlock did not leave .session_key',
+        )
+        os.remove(self.session_key)
+        self.assertTrue(os.path.isfile(self.vault_meta))
+        client = self.start_mcp()
+        result = self.mcp_call(
+            client, 'signet_set_limit', {'category': 'books', 'max_amount': 12}
+        )
+        self.assertTrue(result.get('isError', False), result)
+        text = self.mcp_text(result)
+        lowered = text.lower()
+        self.assertIn('saved', lowered, text)
+        self.assertIn('not signed', lowered, text)
+        self.assertIn(LIMIT_RULE, self.yaml_blob())
+        named = [
+            name
+            for name in ('policy.yaml', 'rules.yaml', self.policy, self.rules)
+            if name in text
+        ]
+        self.assertTrue(named, 'error text does not name the unsigned file: %r' % text)
+
+    def test_m3_successful_mutation_is_signed_and_hook_accepts_it(self):
+        """M3: writable vault-backed mutation returns success; the hook then
+        evaluates the edited, signed files.
+
+        Falsifier: success leaves files unsigned so the next hook denies for
+        integrity, or the new spending limit is not applied.
+        cites: task.txt M3
+        """
+        self.prepare_signed(rules='')
+        client = self.start_mcp()
+        result = self.mcp_call(
+            client, 'signet_set_limit', {'category': 'books', 'max_amount': 12}
+        )
+        self.assertFalse(result.get('isError', False), result)
+        self.assertIn(LIMIT_RULE, self.yaml_blob())
+        allowed = self.hook(claude_payload(BENIGN_CMD))
+        self.assert_allowed('claude', allowed)
+        denied = self.hook(purchase_payload(13))
+        decision, reason = self.decision_and_reason('claude', denied)
+        self.assertEqual(decision, 'deny', denied)
+        self.assertNotIn(
+            SIGN_CMD,
+            reason,
+            'hook rejected the signed edit as an integrity failure: %r' % reason,
+        )
+
+    def test_m4_sign_policy_unwritable_sidecar_is_error(self):
+        """M4: the MCP sign-policy tool that cannot write its sidecar returns isError.
+
+        Falsifier: the tool reports success while policy.hmac is a directory.
+        cites: task.txt M4
+        """
+        self.prepare_signed(rules='')
+        client = self.start_mcp()
+        os.remove(self.policy_hmac)
+        os.mkdir(self.policy_hmac)
+        result = self.mcp_call(client, 'signet_sign_policy', {})
+        self.assertTrue(result.get('isError', False), result)
+        self.assertTrue(
+            os.path.isdir(self.policy_hmac),
+            'sign replaced the sidecar directory',
+        )
+
+
+if __name__ == '__main__':
+    unittest.main()
