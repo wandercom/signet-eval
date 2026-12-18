@@ -2,8 +2,9 @@
 """Independent acceptance tests for fail-closed policy HMAC integrity.
 
 Oracle: Factory tester brief fail-closed-integrity items H1-H5 and M1-M4,
-Validator addition M6, public adapter deny shapes from tests/integration_hook.rs,
-and the MCP stdio contract in tests/test_mcp_behavior.py.
+Validator addition M6, maintainer amendments R1/R2a/R2b/R2d/R3, public adapter
+deny shapes from tests/integration_hook.rs, and the MCP stdio contract in
+tests/test_mcp_behavior.py.
 
 Each test uses a disposable HOME and SIGNET_DIR. The suite never reads the
 contributor's home policy directory, live credentials, or an installed binary.
@@ -24,6 +25,7 @@ import unittest
 BIN = os.environ.get('_'.join(('SIGNET', 'EVAL', 'BINARY')), '')
 BIN_NAME = os.path.basename(BIN) if BIN else 'eval-bin'
 SIGN_CMD = '%s sign' % BIN_NAME
+UNLOCK_CMD = '%s unlock' % BIN_NAME
 PASSPHRASE = 'vault-secret-99'
 HOOK_TIMEOUT = 20
 SETUP_TIMEOUT = 60
@@ -260,6 +262,28 @@ class PolicyIntegrity(unittest.TestCase):
             timeout=timeout,
         )
 
+    def run_cli_at(self, policy, rules, extra, timeout=HOOK_TIMEOUT):
+        args = [BIN, '--policy-path', policy, '--rules-path', rules]
+        args.extend(extra)
+        return subprocess.run(
+            args,
+            cwd=self.cwd,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def run_exact(self, argv, timeout=SETUP_TIMEOUT):
+        return subprocess.run(
+            argv,
+            cwd=self.cwd,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
     def run_with_tty(self, extra, replies, timeout=SETUP_TIMEOUT):
         argv = self.cli_args(extra)
         pid, master = pty.fork()
@@ -353,8 +377,12 @@ class PolicyIntegrity(unittest.TestCase):
         if with_rules_file:
             self.assertTrue(os.path.isfile(self.rules_hmac), 'sign did not write rules.hmac')
 
-    def hook(self, payload, extra_args=()):
-        args = self.cli_args(list(extra_args))
+    def hook(self, payload, extra_args=(), policy=None, rules=None):
+        if policy is None:
+            args = self.cli_args(list(extra_args))
+        else:
+            args = [BIN, '--policy-path', policy, '--rules-path', rules]
+            args.extend(extra_args)
         r = subprocess.run(
             args,
             input=json.dumps(payload),
@@ -391,18 +419,43 @@ class PolicyIntegrity(unittest.TestCase):
         decision, _ = self.decision_and_reason(kind, stdout)
         self.assertEqual(decision, 'allow', 'expected allow for %s, got %r' % (kind, stdout))
 
+    def _failed_paths(self, failed_path):
+        if isinstance(failed_path, (list, tuple)):
+            return list(failed_path)
+        return [failed_path]
+
+    def sign_paths_in_reason(self, reason):
+        idx = reason.find(SIGN_CMD)
+        self.assertGreaterEqual(idx, 0, 'deny reason missing %r: %r' % (SIGN_CMD, reason))
+        rest = reason[idx + len(SIGN_CMD):]
+        paths = []
+        for raw in rest.replace(',', ' ').split():
+            token = raw.strip('\'"`.,;:()[]')
+            if token.startswith('/'):
+                paths.append(token)
+            elif paths:
+                break
+        self.assertTrue(paths, 'deny reason has %r but no absolute path: %r' % (SIGN_CMD, reason))
+        return paths
+
+    def sign_argv_from_reason(self, reason):
+        return [BIN, 'sign'] + self.sign_paths_in_reason(reason)
+
     def assert_integrity_deny(self, kind, stdout, failed_path):
         decision, reason = self.decision_and_reason(kind, stdout)
         self.assertEqual(decision, 'deny', 'expected deny for %s, got %r' % (kind, stdout))
-        self.assertIn(
-            failed_path,
-            reason,
-            'deny reason missing absolute path %s: %r' % (failed_path, reason),
-        )
-        self.assertIn(
-            SIGN_CMD,
-            reason,
-            'deny reason missing re-sign command %r: %r' % (SIGN_CMD, reason),
+        expected = self._failed_paths(failed_path)
+        for path in expected:
+            self.assertIn(
+                path,
+                reason,
+                'deny reason missing absolute path %s: %r' % (path, reason),
+            )
+        found = self.sign_paths_in_reason(reason)
+        self.assertEqual(
+            set(found),
+            set(expected),
+            'reason must give %s followed by exactly the failing path(s): %r' % (SIGN_CMD, reason),
         )
         self.assertNotIn(USER_DENY_REASON, reason)
 
@@ -499,6 +552,8 @@ class PolicyIntegrity(unittest.TestCase):
         self.assertIn('not saved', text.lower(), text)
         named = failed_path in text or os.path.basename(failed_path) in text
         self.assertTrue(named, 'error text does not name %s: %r' % (failed_path, text))
+        exact = '%s %s' % (SIGN_CMD, failed_path)
+        self.assertIn(exact, text, 'M6 refusal missing %r: %r' % (exact, text))
 
     def assert_hook_integrity_deny(self, failed_path):
         out = self.hook(claude_payload(BENIGN_CMD))
@@ -625,6 +680,120 @@ class PolicyIntegrity(unittest.TestCase):
         self._deny_every_adapter(self.rules)
         self.assert_unchanged(snap)
 
+    def test_h3_both_files_fail_reason_names_both_sign_paths(self):
+        """R2b/H3: if policy.yaml and rules.yaml both fail, the deny reason
+        gives BIN sign followed by both absolute paths.
+
+        Falsifier: the reason names only one failing file, or omits the
+        per-file sign command.
+        cites: maintainer R2b
+        """
+        self.prepare_signed()
+        with open(self.policy, 'a') as f:
+            f.write('\n# tampered-policy-both\n')
+        with open(self.rules, 'a') as f:
+            f.write('\n# tampered-rules-both\n')
+        out = self.hook(claude_payload(BENIGN_CMD))
+        self.assert_integrity_deny('claude', out, [self.policy, self.rules])
+
+    def test_r2b_custom_paths_reason_command_restores_allow(self):
+        """R2b: with custom --policy-path/--rules-path, the deny reason's
+        sign command, run in the isolated env, restores a benign allow.
+
+        Falsifier: the reason omits the custom absolute path, or running the
+        named command leaves the hook denying.
+        cites: maintainer R2b
+        """
+        custom = os.path.join(self.tmp, 'custom')
+        os.makedirs(custom)
+        policy = os.path.join(custom, 'policy.yaml')
+        rules = os.path.join(custom, 'rules.yaml')
+        self.write(policy, POLICY)
+        self.write(rules, USER_RULES)
+        self.setup_vault()
+        signed = self.run_cli_at(policy, rules, ['sign'], timeout=SETUP_TIMEOUT)
+        self.assertEqual(signed.returncode, 0, signed.stdout + signed.stderr)
+        self.assert_allowed(
+            'claude',
+            self.hook(claude_payload(BENIGN_CMD), policy=policy, rules=rules),
+        )
+        with open(policy, 'a') as f:
+            f.write('\n# tampered-custom-policy\n')
+        denied = self.hook(claude_payload(BENIGN_CMD), policy=policy, rules=rules)
+        self.assert_integrity_deny('claude', denied, policy)
+        _, reason = self.decision_and_reason('claude', denied)
+        repair = self.run_exact(self.sign_argv_from_reason(reason))
+        self.assertEqual(repair.returncode, 0, repair.stdout + repair.stderr)
+        allowed = self.hook(claude_payload(BENIGN_CMD), policy=policy, rules=rules)
+        self.assert_allowed('claude', allowed)
+
+    def test_r2a_sign_named_file_leaves_other_sidecar_unchanged(self):
+        """R2a: BIN sign <abs rules.yaml> updates rules.hmac and leaves
+        policy.hmac bytes unchanged.
+
+        Falsifier: signing one named file rewrites or creates the other sidecar.
+        cites: maintainer R2a
+        """
+        self.write_unsigned_policy(USER_RULES)
+        self.setup_vault()
+        first = self.run_cli(['sign', self.policy], timeout=SETUP_TIMEOUT)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertTrue(os.path.isfile(self.policy_hmac))
+        policy_hmac_before = self.read_bytes(self.policy_hmac)
+        rules_only = self.run_cli(['sign', self.rules], timeout=SETUP_TIMEOUT)
+        self.assertEqual(rules_only.returncode, 0, rules_only.stdout + rules_only.stderr)
+        self.assertTrue(os.path.isfile(self.rules_hmac), 'named sign did not write rules.hmac')
+        self.assertEqual(self.read_bytes(self.policy_hmac), policy_hmac_before)
+        self.assert_allowed('claude', self.hook(claude_payload(BENIGN_CMD)))
+
+    def test_r2a_sign_missing_file_exits_nonzero_and_signs_nothing(self):
+        """R2a: BIN sign of a non-existent FILE exits non-zero and signs nothing.
+
+        Falsifier: a missing path still writes or updates a sidecar.
+        cites: maintainer R2a
+        """
+        self.prepare_signed()
+        snap = self.snapshot_integrity_files(
+            self.policy, self.rules, self.policy_hmac, self.rules_hmac
+        )
+        missing = os.path.join(self.sdir, 'no-such-policy.yaml')
+        result = self.run_cli(['sign', missing], timeout=SETUP_TIMEOUT)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_unchanged(snap)
+
+    def test_r2d_setup_and_status_report_unsigned_files_without_creating_hmacs(self):
+        """R2d: files created before setup; setup and status name each unsigned
+        file and the BIN sign command with those absolute paths; setup writes
+        no sidecars. After the named sign command, status no longer reports
+        them as unsigned or mismatched.
+
+        Falsifier: setup signs the files, omits a path or the sign command, or
+        status still reports unsigned/mismatched after signing.
+        cites: maintainer R2d
+        """
+        self.write_unsigned_policy(USER_RULES)
+        setup_text, setup_code = self.run_with_tty(['setup'], [PASSPHRASE, PASSPHRASE])
+        self.assertEqual(setup_code, 0, setup_text[-500:])
+        self.assertTrue(os.path.isfile(self.vault_meta))
+        for path in (self.policy, self.rules):
+            self.assertIn(path, setup_text, setup_text[-800:])
+        self.assertIn(SIGN_CMD, setup_text, setup_text[-800:])
+        self.assertFalse(os.path.lexists(self.policy_hmac), 'setup created policy.hmac')
+        self.assertFalse(os.path.lexists(self.rules_hmac), 'setup created rules.hmac')
+        unlock_text, unlock_code = self.run_with_tty(['unlock'], [PASSPHRASE])
+        self.assertEqual(unlock_code, 0, unlock_text[-500:])
+        status = self.run_cli(['status'], timeout=SETUP_TIMEOUT)
+        status_text = status.stdout + status.stderr
+        for path in (self.policy, self.rules):
+            self.assertIn(path, status_text, status_text)
+        self.assertIn(SIGN_CMD, status_text, status_text)
+        signed = self.run_exact([BIN, 'sign', self.policy, self.rules])
+        self.assertEqual(signed.returncode, 0, signed.stdout + signed.stderr)
+        after = self.run_cli(['status'], timeout=SETUP_TIMEOUT)
+        after_text = (after.stdout + after.stderr).lower()
+        self.assertNotIn('unsigned', after_text, after.stdout + after.stderr)
+        self.assertNotIn('mismatch', after_text, after.stdout + after.stderr)
+
     # --- M1-M4 MCP mutation / signing errors ---------------------------------
 
     def test_m1_yaml_write_failure_is_error_and_not_saved(self):
@@ -653,44 +822,42 @@ class PolicyIntegrity(unittest.TestCase):
         self.assertEqual(self.yaml_blob(), before)
         self.assertNotIn(LIMIT_RULE, self.yaml_blob())
 
-    def test_m2_readonly_sidecar_reports_saved_but_not_signed(self):
-        """M2: existing signatures still verify, but the sidecar files are
-        read-only so the new signature cannot be written. isError names the
-        saved-but-unsigned file.
+    def test_r3_readonly_directory_publish_failure_is_not_saved(self):
+        """R3: directory 0555 with YAML files still writable is a publish
+        failure: isError, not saved, files and sidecars unchanged, hook still
+        allows because the previous revision verifies.
 
-        Falsifier: mutation reports success even though the HMAC sidecar cannot
-        be rewritten.
-        cites: task.txt M2
+        Falsifier: the tool reports success, rewrites files, or leaves the
+        previous signed revision unable to allow a benign call.
+        cites: maintainer R3
         """
         if os.geteuid() == 0:
             self.skipTest('permission bits do not prevent writes when running as root')
         self.prepare_signed(rules='')
+        snap = self.snapshot_integrity_files(
+            self.policy, self.rules, self.policy_hmac, self.rules_hmac
+        )
         client = self.start_mcp()
-        os.chmod(self.policy_hmac, 0o444)
-        os.chmod(self.rules_hmac, 0o444)
+        os.chmod(self.sdir, 0o555)
         result = self.mcp_call(
             client, 'signet_set_limit', {'category': 'books', 'max_amount': 12}
         )
         self.assertTrue(result.get('isError', False), result)
-        text = self.mcp_text(result)
-        lowered = text.lower()
-        self.assertIn('saved', lowered, text)
-        self.assertIn('not signed', lowered, text)
-        blob = self.yaml_blob()
-        self.assertIn(LIMIT_RULE, blob, 'edit was not saved to policy/rules YAML')
-        named = [
-            name
-            for name in ('policy.yaml', 'rules.yaml', self.policy, self.rules)
-            if name in text
-        ]
-        self.assertTrue(named, 'error text does not name the unsigned file: %r' % text)
+        self.assertIn('not saved', self.mcp_text(result).lower(), self.mcp_text(result))
         self._restore_write_bits()
+        self.assert_unchanged(snap)
+        self.assertNotIn(LIMIT_RULE, self.yaml_blob())
+        allowed = self.hook(claude_payload(BENIGN_CMD))
+        self.assert_allowed('claude', allowed)
 
-    def test_m2_missing_session_key_reports_saved_but_not_signed(self):
-        """M2: removing .session_key while vault.meta stays makes signing fail.
+    def test_r1_missing_session_key_refuses_and_leaves_files_unchanged(self):
+        """R1: vault.meta present but .session_key removed: mutating tool
+        returns isError, says not saved, mentions locked vault or BIN unlock,
+        and leaves policy, rules, and sidecars unchanged.
 
-        Falsifier: mutation reports success after the cached session key is gone.
-        cites: task.txt M2
+        Falsifier: the edit is saved, or the tool reports a saved-but-unsigned
+        outcome after the session key is gone.
+        cites: maintainer R1
         """
         self.prepare_signed(rules='')
         self.assertTrue(
@@ -699,6 +866,9 @@ class PolicyIntegrity(unittest.TestCase):
         )
         os.remove(self.session_key)
         self.assertTrue(os.path.isfile(self.vault_meta))
+        snap = self.snapshot_integrity_files(
+            self.policy, self.rules, self.policy_hmac, self.rules_hmac
+        )
         client = self.start_mcp()
         result = self.mcp_call(
             client, 'signet_set_limit', {'category': 'books', 'max_amount': 12}
@@ -706,15 +876,11 @@ class PolicyIntegrity(unittest.TestCase):
         self.assertTrue(result.get('isError', False), result)
         text = self.mcp_text(result)
         lowered = text.lower()
-        self.assertIn('saved', lowered, text)
-        self.assertIn('not signed', lowered, text)
-        self.assertIn(LIMIT_RULE, self.yaml_blob())
-        named = [
-            name
-            for name in ('policy.yaml', 'rules.yaml', self.policy, self.rules)
-            if name in text
-        ]
-        self.assertTrue(named, 'error text does not name the unsigned file: %r' % text)
+        self.assertIn('not saved', lowered, text)
+        mentioned = ('locked' in lowered) or (UNLOCK_CMD in text)
+        self.assertTrue(mentioned, 'error text mentions neither locked vault nor unlock: %r' % text)
+        self.assert_unchanged(snap)
+        self.assertNotIn(LIMIT_RULE, self.yaml_blob())
 
     def test_m3_successful_mutation_is_signed_and_hook_accepts_it(self):
         """M3: writable vault-backed mutation returns success; the hook then
@@ -886,6 +1052,56 @@ class PolicyIntegrity(unittest.TestCase):
         self.assertIn('m6_added_rule', self.yaml_blob())
         allowed = self.hook(claude_payload(BENIGN_CMD))
         self.assert_allowed('claude', allowed)
+
+    def test_r3_concurrent_hooks_never_see_integrity_deny_during_mcp_edits(self):
+        """R3: while hooks evaluate benign calls, successful MCP edits never
+        produce an integrity deny, and the final signed state verifies.
+
+        Falsifier: a hook observes a half-published policy and denies for
+        integrity during an otherwise successful edit.
+        cites: maintainer R3
+        """
+        self.prepare_signed(rules='')
+        client = self.start_mcp()
+        stop = threading.Event()
+        started = threading.Event()
+        integrity = []
+        failures = []
+
+        def loop():
+            deadline = time.monotonic() + 45
+            while not stop.is_set() and time.monotonic() < deadline:
+                try:
+                    out = self.hook(claude_payload(BENIGN_CMD))
+                    decision, reason = self.decision_and_reason('claude', out)
+                    if decision == 'deny' and SIGN_CMD in (reason or ''):
+                        integrity.append(reason)
+                    started.set()
+                except Exception as exc:
+                    failures.append(exc)
+                    started.set()
+                    return
+
+        worker = threading.Thread(target=loop)
+        worker.start()
+        self.assertTrue(started.wait(HOOK_TIMEOUT), 'hook loop did not complete a call')
+        try:
+            for amount in range(1, 21):
+                result = self.mcp_call(
+                    client,
+                    'signet_set_limit',
+                    {'category': 'books', 'max_amount': amount},
+                )
+                self.assertFalse(result.get('isError', False), result)
+        finally:
+            stop.set()
+            worker.join(HOOK_TIMEOUT + 5)
+        self.assertFalse(worker.is_alive(), 'hook loop did not stop')
+        self.assertEqual(failures, [], failures)
+        self.assertEqual(integrity, [], integrity)
+        allowed = self.hook(claude_payload(BENIGN_CMD))
+        self.assert_allowed('claude', allowed)
+        self.assertIn('limit_books_20', self.yaml_blob())
 
 
 if __name__ == '__main__':
