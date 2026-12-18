@@ -437,6 +437,14 @@ signet-eval log                        # recent action log
 signet-eval unlock                     # refresh session after timeout
 ```
 
+After creating a vault or upgrading an existing installation, run the
+[status command](#all-commands) to check each configured policy file. Review
+any unsigned or mismatched file, then run the printed signing command from
+your own terminal. Setup and status report signature readiness without signing
+the files. A locked vault blocks tool calls while enforcement is enabled and
+blocks MCP policy edits. Run the [unlock command](#all-commands) from your own
+terminal, then rerun status.
+
 Credentials support scoped access via `request_capability`: domain restrictions, purpose constraints, per-use amount caps, and one-time tokens that auto-invalidate after a single use.
 
 Spending limits use the vault ledger — each tool call that spends money is logged, and `spend_plus_amount_gt()` checks cumulative totals before allowing the next purchase.
@@ -461,10 +469,18 @@ signet-eval ships with locked rules that prevent an AI agent from disabling its 
 These rules are:
 - **Locked** — MCP tools refuse to remove, edit, or reorder them
 - **Position-protected** — Unlocked rules cannot be reordered above locked rules (first-match-wins)
-- **Hardcoded in defaults** — If the policy file is corrupted or missing, the binary falls back to hardcoded defaults that include self-protection
+- **Hardcoded in defaults** — Missing system policy and YAML parse errors use hardcoded defaults that include self-protection
 - **Version-reconciled** — Current compiled defaults overlay stale system-policy snapshots by rule name, so an upgrade does not require rerunning `init`
 - **Reserved-name reconciled** — Built-in rule names are owned by the binary; host-specific system rules must use distinct names, while user rules remain the supported override layer for unlocked defaults
-- **HMAC-backed** — Direct file edits break the policy signature, triggering fallback to safe defaults
+- **HMAC-backed** — When the vault key is loaded, the hook denies tool calls if
+  an existing `policy.yaml` or `rules.yaml` has a missing or mismatched signature.
+  The denial lists all affected paths, including any configured with
+  `--policy-path` or `--rules-path`. Review those files and run the printed
+  [sign command](#all-commands) from your own terminal. Pass file paths to the
+  sign command to sign exactly those files. Calling it without paths signs the
+  configured system policy, plus the rules file and inject allowlist when present.
+  When a configured vault is locked, the hook blocks tool calls while enforcement
+  is enabled. Run the [unlock command](#all-commands) from your own terminal.
 
 ## MCP Management Server
 
@@ -494,7 +510,17 @@ claude mcp add --scope user --transport stdio signet -- signet-eval serve
 | `signet_sign_policy` | HMAC-sign the policy file |
 | `signet_reset_session` | Clear spending counters |
 
-All mutating operations auto-sign the policy when the vault is available.
+With a vault configured, MCP policy edits require an unlocked vault and a valid
+signature on any existing file. If a check fails, MCP returns an error before
+saving. Review the named file and run the printed signing command for an
+integrity error, or unlock the vault from your own terminal for a locked-vault
+error.
+
+MCP publishes a signed edit by replacing the policy file after preparing its
+signature. The previous revision stays valid until the replacement. If the
+server cannot remove the previous signature after the replacement, the edit
+still succeeds and the reply explains that the prior signature remains
+accepted until the next save or sign.
 
 ## MCP Proxy
 

@@ -34,6 +34,9 @@ regex = "1"
 # Subprocess timeout (for ensure check scripts)
 wait-timeout = "0.2"
 
+# Atomic policy file replacement
+tempfile = "3"
+
 # CLI
 clap = { version = "4", features = ["derive"] }
 rpassword = "7"
@@ -50,9 +53,6 @@ async-trait = { version = "0.1", optional = true }
 [features]
 default = ["mcp"]
 mcp = ["dep:rmcp", "dep:tokio", "dep:schemars", "dep:async-trait"]
-
-[dev-dependencies]
-tempfile = "3"
 
 [profile.release]
 opt-level = 3

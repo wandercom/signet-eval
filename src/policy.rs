@@ -1079,31 +1079,21 @@ pub fn load_policy(path: &Path) -> CompiledPolicy {
 /// Evaluation order: locked rules (from policy.yaml) → user rules (from rules.yaml) → unlocked system defaults (from policy.yaml).
 /// Falls back gracefully if rules.yaml doesn't exist.
 pub fn load_merged_policy(policy_path: &Path, rules_path: &Path) -> CompiledPolicy {
+    let policy = std::fs::read_to_string(policy_path).ok();
+    let rules = std::fs::read_to_string(rules_path).ok();
+    compile_policy_sources(policy.as_deref(), rules.as_deref())
+}
+
+pub(crate) fn compile_policy_sources(policy: Option<&str>, rules: Option<&str>) -> CompiledPolicy {
     // System policy: missing file is benign (no per-host system rules installed) — fall back to
     // the hardcoded baseline (self-protection + system defaults) and STILL load user rules.
     // Malformed YAML also falls back to baseline rather than dropping user rules silently.
-    let installed_system_config = match std::fs::read_to_string(policy_path) {
-        Ok(content) => serde_yaml::from_str::<PolicyConfig>(&content)
-            .unwrap_or_else(|_| baseline_system_config()),
-        Err(_) => baseline_system_config(),
-    };
+    let installed_system_config = policy
+        .and_then(|content| serde_yaml::from_str::<PolicyConfig>(content).ok())
+        .unwrap_or_else(baseline_system_config);
     let system_config = overlay_current_system_rules(installed_system_config);
 
-    let user_rules = match std::fs::read_to_string(rules_path) {
-        Ok(content) => {
-            match serde_yaml::from_str::<Vec<PolicyRule>>(&content) {
-                Ok(rules) => rules,
-                Err(_) => {
-                    // Try parsing as PolicyConfig (version/rules/default_action wrapper)
-                    match serde_yaml::from_str::<PolicyConfig>(&content) {
-                        Ok(config) => config.rules,
-                        Err(_) => vec![],
-                    }
-                }
-            }
-        }
-        Err(_) => vec![], // rules.yaml is optional
-    };
+    let user_rules = rules.map(parse_user_rules).unwrap_or_default();
 
     let merged = merge_rules(&system_config.rules, &user_rules);
     let config = PolicyConfig {
@@ -1182,22 +1172,18 @@ pub fn load_policy_config(path: &Path) -> Result<PolicyConfig, String> {
 
 /// Load user rules from rules.yaml. Returns empty vec if file doesn't exist.
 pub fn load_rules(path: &Path) -> Vec<PolicyRule> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => {
-            // Try as bare list of rules first (simpler format)
-            match serde_yaml::from_str::<Vec<PolicyRule>>(&content) {
-                Ok(rules) => rules,
-                Err(_) => {
-                    // Fall back to PolicyConfig wrapper
-                    match serde_yaml::from_str::<PolicyConfig>(&content) {
-                        Ok(config) => config.rules,
-                        Err(_) => vec![],
-                    }
-                }
-            }
-        }
-        Err(_) => vec![],
-    }
+    std::fs::read_to_string(path)
+        .ok()
+        .as_deref()
+        .map(parse_user_rules)
+        .unwrap_or_default()
+}
+
+pub(crate) fn parse_user_rules(content: &str) -> Vec<PolicyRule> {
+    // Existing installs may use a bare list or a PolicyConfig wrapper.
+    serde_yaml::from_str::<Vec<PolicyRule>>(content)
+        .or_else(|_| serde_yaml::from_str::<PolicyConfig>(content).map(|config| config.rules))
+        .unwrap_or_default()
 }
 
 /// Known condition function names.

@@ -5,7 +5,7 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::policy::{Decision, EnsureConfig, GateConfig, PolicyConfig, PolicyRule};
@@ -25,43 +25,100 @@ fn load_policy_effective() -> PolicyConfig {
         .unwrap_or_else(|_| crate::policy::baseline_system_config())
 }
 
-// Mutation paths preserve the serialized policy rather than writing the overlay.
-fn load_policy_raw() -> PolicyConfig {
-    crate::policy::load_policy_config(&policy_path()).unwrap_or_default()
-}
-
 fn load_rules_raw() -> Vec<PolicyRule> {
     crate::policy::load_rules(&rules_path())
 }
 
-fn save_rules(rules: &[PolicyRule]) {
-    let path = rules_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    if let Ok(yaml) = serde_yaml::to_string(rules) {
-        std::fs::write(&path, &yaml).ok();
-    }
+struct PolicyEdit {
+    path: PathBuf,
+    original: std::io::Result<Option<String>>,
+    signing: Option<(vault::SessionKey, std::fs::File)>,
 }
 
-fn save_policy(config: &PolicyConfig) {
-    let path = policy_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok();
+impl PolicyEdit {
+    fn open(path: PathBuf) -> Result<Self, String> {
+        if !vault::vault_exists() {
+            let original = match std::fs::read_to_string(&path) {
+                Ok(contents) => Ok(Some(contents)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            };
+            return Ok(Self {
+                path,
+                original,
+                signing: None,
+            });
+        }
+        let key = vault::cached_session_key().ok_or_else(|| {
+            format!(
+                "The change to {} was not saved because the vault is locked. Run `{} unlock` from your own terminal and retry.",
+                path.display(),
+                env!("CARGO_BIN_NAME"),
+            )
+        })?;
+        let guard = vault::lock_policy_writes().map_err(|e| save_error(&path, &e))?;
+        let original = vault::read_policy_revision(&key, &path).map_err(|_| {
+            format!(
+                "The change to {} was not saved because the file failed its integrity check. Review this file and re-sign it from your own terminal with `{}`.",
+                vault::absolute_policy_path(&path).display(),
+                vault::policy_sign_command(&[&path]),
+            )
+        })?;
+        Ok(Self {
+            path,
+            original: Ok(original),
+            signing: Some((key, guard)),
+        })
     }
-    if let Ok(yaml) = serde_yaml::to_string(config) {
-        std::fs::write(&path, &yaml).ok();
-    }
-}
 
-/// Auto-sign both policy and rules files after MCP modifications (if vault is available).
-fn auto_sign() {
-    if let Some(v) = vault::try_load_vault() {
-        let _ = vault::sign_policy(v.session_key(), &policy_path());
-        if rules_path().exists() {
-            let _ = vault::sign_policy(v.session_key(), &rules_path());
+    fn rules(&self) -> Vec<PolicyRule> {
+        match &self.original {
+            Ok(Some(contents)) => crate::policy::parse_user_rules(contents),
+            _ => Vec::new(),
         }
     }
+
+    // Edits preserve the serialized system policy rather than writing the overlay.
+    fn policy_config(&self) -> Result<PolicyConfig, String> {
+        match &self.original {
+            Ok(Some(contents)) => {
+                serde_yaml::from_str(contents).map_err(|e| format!("YAML parse error: {e}"))
+            }
+            Ok(None) => Err("Cannot read policy file: file not found".into()),
+            Err(e) => Err(format!("Cannot read policy file: {e}")),
+        }
+    }
+
+    fn publish(&self, value: &(impl serde::Serialize + ?Sized)) -> Result<bool, String> {
+        let signing = self
+            .signing
+            .as_ref()
+            .map(|(key, _guard)| (key, self.original.as_ref().ok().and_then(Option::as_deref)));
+        let yaml = serde_yaml::to_string(value).map_err(|e| save_error(&self.path, &e))?;
+        vault::publish_policy_edit(&self.path, &yaml, signing)
+            .map_err(|e| save_error(&self.path, &e))
+    }
+
+    fn save(
+        &self,
+        value: &(impl serde::Serialize + ?Sized),
+        reply: String,
+    ) -> Result<String, String> {
+        Ok(save_reply(reply, self.publish(value)?))
+    }
+}
+
+fn save_reply(mut reply: String, previous_accepted: bool) -> String {
+    if previous_accepted {
+        reply.push_str(
+            " The previous revision's signature stays accepted until the next save or sign.",
+        );
+    }
+    reply
+}
+
+fn save_error(path: &Path, error: &impl std::fmt::Display) -> String {
+    format!("The change to {} was not saved: {error}", path.display())
 }
 
 impl Default for PolicyConfig {
@@ -266,36 +323,47 @@ impl ServerHandler for SignetMcpServer {
     ) -> impl std::future::Future<Output = Result<CallToolResult, McpError>> + Send + '_ {
         async move {
             let empty = serde_json::Map::new();
-            let args_map = request.arguments.as_ref().unwrap_or(&empty);
-            let args = &args_map;
-            let result = handle_tool(&request.name, args);
-            Ok(CallToolResult::success(vec![ContentBlock::text(result)]))
+            let args = request.arguments.as_ref().unwrap_or(&empty);
+            let result = match request.name.as_ref() {
+                "signet_add_rule" => handle_add_rule(args),
+                "signet_remove_rule" => handle_remove_rule(args),
+                "signet_set_limit" => handle_set_limit(args),
+                "signet_validate" => handle_validate(args),
+                "signet_reorder_rule" => handle_reorder_rule(args),
+                "signet_edit_rule" => handle_edit_rule(args),
+                "signet_sign_policy" => handle_sign_policy(),
+                name => {
+                    let reply = handle_tool(name, args);
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(reply)]));
+                }
+            };
+            let (reply, is_error) = match result {
+                Ok(reply) => (reply, false),
+                Err(reply) => (reply, true),
+            };
+            let content = vec![ContentBlock::text(crate::secret_mask::mask(&reply))];
+            Ok(if is_error {
+                CallToolResult::error(content)
+            } else {
+                CallToolResult::success(content)
+            })
         }
     }
 }
 
 // === Tool Handlers ===
 
-/// Run one management tool. Every reply passes through known-secret masking,
-/// so recent actions, status, violations, rule listings and test reasons show
-/// `$NAME` instead of a masked value.
+/// Run a management tool outside the policy write/sign path and mask its reply.
 fn handle_tool(name: &str, args: &serde_json::Map<String, Value>) -> String {
     let result = match name {
         "signet_list_rules" => handle_list_rules(),
-        "signet_add_rule" => handle_add_rule(args),
-        "signet_remove_rule" => handle_remove_rule(args),
-        "signet_set_limit" => handle_set_limit(args),
         "signet_status" => handle_status(),
         "signet_recent_actions" => handle_recent_actions(args),
         "signet_store_credential" => handle_store_credential(args),
         "signet_list_credentials" => handle_list_credentials(),
         "signet_delete_credential" => handle_delete_credential(args),
-        "signet_validate" => handle_validate(args),
         "signet_test" => handle_test(args),
         "signet_condition_help" => handle_condition_help(),
-        "signet_reorder_rule" => handle_reorder_rule(args),
-        "signet_edit_rule" => handle_edit_rule(args),
-        "signet_sign_policy" => handle_sign_policy(),
         "signet_reset_session" => handle_reset_session(),
         "signet_use_credential" => handle_use_credential(args),
         "signet_preflight_submit" => handle_preflight_submit(args),
@@ -368,7 +436,7 @@ fn handle_list_rules() -> String {
     lines.join("\n")
 }
 
-fn handle_add_rule(args: &serde_json::Map<String, Value>) -> String {
+fn handle_add_rule(args: &serde_json::Map<String, Value>) -> Result<String, String> {
     let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let action_str = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
     let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("");
@@ -393,9 +461,9 @@ fn handle_add_rule(args: &serde_json::Map<String, Value>) -> String {
         "GATE" => Decision::Gate,
         "ENSURE" => Decision::Ensure,
         _ => {
-            return format!(
+            return Ok(format!(
                 "Invalid action '{action_str}'. Must be ALLOW, DENY, ASK, GATE, or ENSURE."
-            )
+            ))
         }
     };
 
@@ -410,18 +478,18 @@ fn handle_add_rule(args: &serde_json::Map<String, Value>) -> String {
                     .unwrap_or("")
                     .to_string();
                 if requires_prior.is_empty() {
-                    return "GATE action requires gate.requires_prior".into();
+                    return Ok("GATE action requires gate.requires_prior".into());
                 }
                 let within = g.get("within").and_then(|v| v.as_u64()).unwrap_or(50) as u32;
                 if within < 1 || within > 500 {
-                    return "gate.within must be 1-500".into();
+                    return Ok("gate.within must be 1-500".into());
                 }
                 Some(GateConfig {
                     requires_prior,
                     within,
                 })
             }
-            None => return "GATE action requires a 'gate' config object".into(),
+            None => return Ok("GATE action requires a 'gate' config object".into()),
         }
     } else {
         None
@@ -438,11 +506,11 @@ fn handle_add_rule(args: &serde_json::Map<String, Value>) -> String {
                     .unwrap_or("")
                     .to_string();
                 if let Err(err) = crate::policy::validate_ensure_check_name(&check) {
-                    return format!("Invalid ensure.check: {err}");
+                    return Ok(format!("Invalid ensure.check: {err}"));
                 }
                 let timeout = e.get("timeout").and_then(|v| v.as_u64()).unwrap_or(5) as u32;
                 if timeout < 1 || timeout > 30 {
-                    return "ensure.timeout must be 1-30".into();
+                    return Ok("ensure.timeout must be 1-30".into());
                 }
                 let message = e
                     .get("message")
@@ -455,22 +523,25 @@ fn handle_add_rule(args: &serde_json::Map<String, Value>) -> String {
                     message,
                 })
             }
-            None => return "ENSURE action requires an 'ensure' config object".into(),
+            None => return Ok("ENSURE action requires an 'ensure' config object".into()),
         }
     } else {
         None
     };
 
     // Check name uniqueness across both system and user rules
+    let edit = PolicyEdit::open(rules_path())?;
     let system_config = load_policy_effective();
-    let mut user_rules = load_rules_raw();
+    let mut user_rules = edit.rules();
     if system_config.rules.iter().any(|r| r.name == name) {
-        return format!(
+        return Ok(format!(
             "Rule '{name}' already exists in system policy. Use a different name or override it."
-        );
+        ));
     }
     if user_rules.iter().any(|r| r.name == name) {
-        return format!("Rule '{name}' already exists in user rules. Remove it first.");
+        return Ok(format!(
+            "Rule '{name}' already exists in user rules. Remove it first."
+        ));
     }
 
     user_rules.push(PolicyRule {
@@ -485,38 +556,43 @@ fn handle_add_rule(args: &serde_json::Map<String, Value>) -> String {
         ensure,
         inject: None,
     });
-    save_rules(&user_rules);
-    auto_sign();
-    format!("Added rule '{name}' ({action:?}) to user rules: {reason}")
+    edit.save(
+        &user_rules,
+        format!("Added rule '{name}' ({action:?}) to user rules: {reason}"),
+    )
 }
 
-fn handle_remove_rule(args: &serde_json::Map<String, Value>) -> String {
+fn handle_remove_rule(args: &serde_json::Map<String, Value>) -> Result<String, String> {
     let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
     // Check if it's a locked system rule
+    let edit = PolicyEdit::open(rules_path())?;
     let system_config = load_policy_effective();
-    let mut user_rules = load_rules_raw();
+    let mut user_rules = edit.rules();
     if let Some(rule) = system_config.rules.iter().find(|r| r.name == name) {
         if rule.locked {
-            return format!("Cannot remove rule '{name}': rule is locked (self-protection).");
+            return Ok(format!(
+                "Cannot remove rule '{name}': rule is locked (self-protection)."
+            ));
         }
         if !user_rules.iter().any(|r| r.name == name) {
-            return format!(
+            return Ok(format!(
                 "Cannot remove system rule '{name}'. Add an overriding rule in user rules instead."
-            );
+            ));
         }
     }
     // Remove from user rules
     let before = user_rules.len();
     user_rules.retain(|r| r.name != name);
     if user_rules.len() == before {
-        return format!("Rule '{name}' not found in user rules.");
+        return Ok(format!("Rule '{name}' not found in user rules."));
     }
-    save_rules(&user_rules);
-    auto_sign();
-    format!("Removed rule '{name}' from user rules.")
+    edit.save(
+        &user_rules,
+        format!("Removed rule '{name}' from user rules."),
+    )
 }
 
-fn handle_set_limit(args: &serde_json::Map<String, Value>) -> String {
+fn handle_set_limit(args: &serde_json::Map<String, Value>) -> Result<String, String> {
     let category = args.get("category").and_then(|v| v.as_str()).unwrap_or("");
     let max_amount = args
         .get("max_amount")
@@ -533,7 +609,8 @@ fn handle_set_limit(args: &serde_json::Map<String, Value>) -> String {
 
     let name = format!("limit_{}_{}", category, max_amount as u64);
 
-    let mut config = load_policy_raw();
+    let edit = PolicyEdit::open(policy_path())?;
+    let mut config = edit.policy_config().unwrap_or_default();
     config.rules.retain(|r| r.name != name);
     config.rules.push(PolicyRule {
         name: name.clone(),
@@ -552,9 +629,10 @@ fn handle_set_limit(args: &serde_json::Map<String, Value>) -> String {
         ensure: None,
         inject: None,
     });
-    save_policy(&config);
-    auto_sign();
-    format!("Set ${max_amount:.0}/{per} limit on {category}.")
+    edit.save(
+        &config,
+        format!("Set ${max_amount:.0}/{per} limit on {category}."),
+    )
 }
 
 fn handle_status() -> String {
@@ -675,16 +753,22 @@ fn handle_delete_credential(args: &serde_json::Map<String, Value>) -> String {
     }
 }
 
-fn handle_validate(args: &serde_json::Map<String, Value>) -> String {
+fn handle_validate(args: &serde_json::Map<String, Value>) -> Result<String, String> {
     let fix = args.get("fix").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut lines = Vec::new();
+    let mut previous_accepted = false;
 
     // Validate system policy
     lines.push("--- System policy ---".to_string());
     let path = policy_path();
-    match crate::policy::load_policy_config(&path) {
+    let edit = fix.then(|| PolicyEdit::open(path.clone())).transpose()?;
+    let config = match &edit {
+        Some(edit) => edit.policy_config(),
+        None => crate::policy::load_policy_config(&path),
+    };
+    match config {
         Ok(mut config) => {
-            if fix {
+            if let Some(edit) = edit {
                 let result = crate::policy::fix_system_policy(&mut config);
                 if result.rules_removed.is_empty() && result.rules_modified.is_empty() {
                     lines.push(format!(
@@ -692,9 +776,8 @@ fn handle_validate(args: &serde_json::Map<String, Value>) -> String {
                         config.rules.len()
                     ));
                 } else {
+                    previous_accepted = edit.publish(&config)?;
                     lines.push(format!("Fixed: {}", result.description));
-                    save_policy(&config);
-                    auto_sign();
                 }
             }
             let diagnostics = crate::policy::validate_system_policy(&config);
@@ -738,7 +821,7 @@ fn handle_validate(args: &serde_json::Map<String, Value>) -> String {
         }
     }
 
-    lines.join("\n")
+    Ok(save_reply(lines.join("\n"), previous_accepted))
 }
 
 fn handle_test(args: &serde_json::Map<String, Value>) -> String {
@@ -768,73 +851,84 @@ fn handle_test(args: &serde_json::Map<String, Value>) -> String {
     lines.join("\n")
 }
 
-fn handle_reorder_rule(args: &serde_json::Map<String, Value>) -> String {
+fn handle_reorder_rule(args: &serde_json::Map<String, Value>) -> Result<String, String> {
     let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let position = args.get("position").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     if position == 0 {
-        return "Position must be >= 1".into();
+        return Ok("Position must be >= 1".into());
     }
 
     // Check if it's a system/locked rule
+    let edit = PolicyEdit::open(rules_path())?;
     let system_config = load_policy_effective();
+    let mut user_rules = edit.rules();
     if system_config
         .rules
         .iter()
         .any(|r| r.name == name && r.locked)
     {
-        return format!("Cannot reorder rule '{name}': rule is locked (self-protection).");
+        return Ok(format!(
+            "Cannot reorder rule '{name}': rule is locked (self-protection)."
+        ));
     }
     // A user rule sharing an unlocked system name is the one in force, so it
     // stays manageable here.
     if system_config.rules.iter().any(|r| r.name == name)
-        && !load_rules_raw().iter().any(|r| r.name == name)
+        && !user_rules.iter().any(|r| r.name == name)
     {
-        return format!("Cannot reorder system rule '{name}'. Only user rules can be reordered.");
+        return Ok(format!(
+            "Cannot reorder system rule '{name}'. Only user rules can be reordered."
+        ));
     }
 
     // Reorder within user rules
-    let mut user_rules = load_rules_raw();
     let idx = user_rules.iter().position(|r| r.name == name);
     match idx {
-        None => format!("Rule '{name}' not found in user rules."),
+        None => Ok(format!("Rule '{name}' not found in user rules.")),
         Some(old_idx) => {
             let rule = user_rules.remove(old_idx);
             let new_idx = (position - 1).min(user_rules.len());
             user_rules.insert(new_idx, rule);
-            save_rules(&user_rules);
-            auto_sign();
-            format!(
-                "Moved user rule '{name}' to position {} (within user rules).",
-                new_idx + 1
+            edit.save(
+                &user_rules,
+                format!(
+                    "Moved user rule '{name}' to position {} (within user rules).",
+                    new_idx + 1
+                ),
             )
         }
     }
 }
 
-fn handle_edit_rule(args: &serde_json::Map<String, Value>) -> String {
+fn handle_edit_rule(args: &serde_json::Map<String, Value>) -> Result<String, String> {
     let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
     // Check if it's a system/locked rule
+    let edit = PolicyEdit::open(rules_path())?;
     let system_config = load_policy_effective();
+    let mut user_rules = edit.rules();
     if system_config
         .rules
         .iter()
         .any(|r| r.name == name && r.locked)
     {
-        return format!("Cannot edit rule '{name}': rule is locked (self-protection).");
+        return Ok(format!(
+            "Cannot edit rule '{name}': rule is locked (self-protection)."
+        ));
     }
     // A user rule sharing an unlocked system name is the one in force, so it
     // stays manageable here.
     if system_config.rules.iter().any(|r| r.name == name)
-        && !load_rules_raw().iter().any(|r| r.name == name)
+        && !user_rules.iter().any(|r| r.name == name)
     {
-        return format!("Cannot edit system rule '{name}'. Add an overriding user rule instead.");
+        return Ok(format!(
+            "Cannot edit system rule '{name}'. Add an overriding user rule instead."
+        ));
     }
 
     // Edit in user rules
-    let mut user_rules = load_rules_raw();
     let rule = user_rules.iter_mut().find(|r| r.name == name);
     match rule {
-        None => format!("Rule '{name}' not found in user rules."),
+        None => Ok(format!("Rule '{name}' not found in user rules.")),
         Some(rule) => {
             let mut changes = Vec::new();
             if let Some(action_str) = args.get("action").and_then(|v| v.as_str()) {
@@ -859,7 +953,7 @@ fn handle_edit_rule(args: &serde_json::Map<String, Value>) -> String {
                         rule.action = Decision::Ensure;
                         changes.push("action");
                     }
-                    _ => return format!("Invalid action '{action_str}'."),
+                    _ => return Ok(format!("Invalid action '{action_str}'.")),
                 }
             }
             if let Some(reason) = args.get("reason").and_then(|v| v.as_str()) {
@@ -884,7 +978,7 @@ fn handle_edit_rule(args: &serde_json::Map<String, Value>) -> String {
                     .unwrap_or("")
                     .to_string();
                 if requires_prior.is_empty() {
-                    return "gate.requires_prior cannot be empty".into();
+                    return Ok("gate.requires_prior cannot be empty".into());
                 }
                 let within = gc.get("within").and_then(|v| v.as_u64()).unwrap_or(50) as u32;
                 rule.gate = Some(GateConfig {
@@ -900,7 +994,7 @@ fn handle_edit_rule(args: &serde_json::Map<String, Value>) -> String {
                     .unwrap_or("")
                     .to_string();
                 if let Err(err) = crate::policy::validate_ensure_check_name(&check) {
-                    return format!("Invalid ensure.check: {err}");
+                    return Ok(format!("Invalid ensure.check: {err}"));
                 }
                 let timeout = ec.get("timeout").and_then(|v| v.as_u64()).unwrap_or(5) as u32;
                 let message = ec
@@ -915,30 +1009,39 @@ fn handle_edit_rule(args: &serde_json::Map<String, Value>) -> String {
                 });
                 changes.push("ensure");
             }
-            save_rules(&user_rules);
-            auto_sign();
-            format!("Updated user rule '{name}': changed {}", changes.join(", "))
+            edit.save(
+                &user_rules,
+                format!("Updated user rule '{name}': changed {}", changes.join(", ")),
+            )
         }
     }
 }
 
-fn handle_sign_policy() -> String {
-    match vault::try_load_vault() {
-        Some(v) => {
-            let mut results = Vec::new();
-            match vault::sign_policy(v.session_key(), &policy_path()) {
-                Ok(_) => results.push("System policy signed.".to_string()),
-                Err(e) => results.push(format!("Error signing policy: {e}")),
-            }
-            if rules_path().exists() {
-                match vault::sign_policy(v.session_key(), &rules_path()) {
-                    Ok(_) => results.push("User rules signed.".to_string()),
-                    Err(e) => results.push(format!("Error signing rules: {e}")),
-                }
-            }
-            results.join(" ")
+fn handle_sign_policy() -> Result<String, String> {
+    let key = vault::cached_session_key()
+        .ok_or("Vault not set up or locked (needed for signing key).")?;
+    let mut results = Vec::new();
+    let mut failed = false;
+    for (path, label, required) in [
+        (policy_path(), "System policy", true),
+        (rules_path(), "User rules", false),
+    ] {
+        if !required && !path.exists() {
+            continue;
         }
-        None => "Vault not set up or locked (needed for signing key).".into(),
+        match vault::sign_policy(&key, &path) {
+            Ok(()) => results.push(format!("{label} signed.")),
+            Err(e) => {
+                failed = true;
+                results.push(format!("Error signing {}: {e}", path.display()));
+            }
+        }
+    }
+    let reply = results.join(" ");
+    if failed {
+        Err(reply)
+    } else {
+        Ok(reply)
     }
 }
 

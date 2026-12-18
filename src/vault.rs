@@ -20,7 +20,9 @@ use rand::RngCore;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
@@ -38,6 +40,7 @@ const MAX_PREFLIGHT_CONSTRAINTS: usize = 20;
 const DEFAULT_VIOLATION_THRESHOLD: u32 = 5;
 
 type HmacSha256 = Hmac<Sha256>;
+pub(crate) type SessionKey = [u8; KEY_LEN];
 
 const CLIENT_SESSION_KEYS: &[&str] = &[
     "SIGNET_CHAT_ID",
@@ -175,9 +178,9 @@ struct VaultMeta {
 // === Policy Integrity ===
 
 /// Compute HMAC of a policy file's contents using the session key.
-pub fn policy_hmac(session_key: &[u8; KEY_LEN], policy_content: &str) -> String {
+pub fn policy_hmac(session_key: &SessionKey, policy_content: impl AsRef<[u8]>) -> String {
     let mut mac = <HmacSha256 as Mac>::new_from_slice(session_key).unwrap();
-    mac.update(policy_content.as_bytes());
+    mac.update(policy_content.as_ref());
     B64.encode(mac.finalize().into_bytes())
 }
 
@@ -186,29 +189,300 @@ pub fn policy_hmac(session_key: &[u8; KEY_LEN], policy_content: &str) -> String 
 /// - No HMAC file but vault exists: false (fail closed — policy was modified without signing)
 /// - HMAC mismatch: false
 pub fn verify_policy_integrity(session_key: &[u8; KEY_LEN], policy_path: &std::path::Path) -> bool {
-    let hmac_path = policy_path.with_extension("hmac");
     let policy_content = match std::fs::read_to_string(policy_path) {
         Ok(c) => c,
         Err(_) => return true, // No policy file = ok (uses defaults)
     };
-    let expected = match std::fs::read_to_string(&hmac_path) {
-        Ok(h) => h.trim().to_string(),
-        Err(_) => return false, // Vault exists but no HMAC = fail closed
-    };
-    let actual = policy_hmac(session_key, &policy_content);
-    actual == expected
+    check_policy_signature(session_key, policy_path, &policy_content).is_ok()
 }
 
-/// Sign a policy file — write its HMAC alongside it.
-pub fn sign_policy(
-    session_key: &[u8; KEY_LEN],
-    policy_path: &std::path::Path,
-) -> Result<(), String> {
-    let hmac_path = policy_path.with_extension("hmac");
-    let content = std::fs::read_to_string(policy_path).map_err(|e| format!("read policy: {e}"))?;
+#[derive(Clone, Copy)]
+pub(crate) enum SignatureFailure {
+    Unsigned,
+    Mismatched,
+}
+
+impl SignatureFailure {
+    pub(crate) fn state(self) -> &'static str {
+        match self {
+            Self::Unsigned => "unsigned",
+            Self::Mismatched => "mismatched",
+        }
+    }
+}
+
+fn check_policy_signature(
+    session_key: &SessionKey,
+    policy_path: &Path,
+    contents: &str,
+) -> Result<(), SignatureFailure> {
+    let signatures = fs::read_to_string(policy_path.with_extension("hmac")).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            SignatureFailure::Unsigned
+        } else {
+            SignatureFailure::Mismatched
+        }
+    })?;
+    let actual = policy_hmac(session_key, contents);
+    if signatures
+        .lines()
+        .any(|signature| signature.trim() == actual)
+    {
+        return Ok(());
+    }
+    Err(SignatureFailure::Mismatched)
+}
+
+/// Read a revision while the caller holds the policy writer lock.
+pub(crate) fn read_policy_revision(
+    key: &SessionKey,
+    path: &Path,
+) -> Result<Option<String>, SignatureFailure> {
+    match fs::read_to_string(path) {
+        Ok(contents) => {
+            check_policy_signature(key, path, &contents)?;
+            Ok(Some(contents))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(SignatureFailure::Mismatched),
+    }
+}
+
+/// Read the exact bytes that verified. If the reads straddled a commit, retry
+/// with writers excluded so a retired signature does not cause a false denial.
+pub(crate) fn read_verified_policy(
+    key: &SessionKey,
+    path: &Path,
+) -> Result<Option<String>, SignatureFailure> {
+    let revision = read_policy_revision(key, path);
+    if revision.is_ok() {
+        return revision;
+    }
+    let retry = read_policy_revision(key, path);
+    if retry.is_ok() {
+        return retry;
+    }
+    let Ok(guard) = File::open(meta_path()) else {
+        return retry;
+    };
+    if guard.lock_shared().is_err() {
+        return retry;
+    }
+    read_policy_revision(key, path)
+}
+
+/// Serialize policy writers that use this vault across CLI and MCP processes.
+pub(crate) fn lock_policy_writes() -> io::Result<File> {
+    let guard = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(meta_path())?;
+    guard.lock()?;
+    Ok(guard)
+}
+
+pub(crate) fn absolute_policy_path(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub(crate) fn policy_sign_command(paths: &[&Path]) -> String {
+    let mut command = format!("{} sign", env!("CARGO_BIN_NAME"));
+    for path in paths {
+        let absolute = absolute_policy_path(path);
+        let path = absolute.to_string_lossy();
+        command.push(' ');
+        if path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+        {
+            command.push_str(&path);
+        } else {
+            command.push('\'');
+            command.push_str(&path.replace('\'', "'\\''"));
+            command.push('\'');
+        }
+    }
+    command
+}
+
+fn stage_policy_file(path: &Path, contents: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+    let permissions = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.permissions().readonly() => {
+            Some(metadata.permissions())
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "target is not a writable regular file",
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let mut temp = tempfile::NamedTempFile::new_in(parent.unwrap_or_else(|| Path::new(".")))?;
+    temp.write_all(contents)?;
+    if let Some(permissions) = permissions {
+        temp.as_file().set_permissions(permissions)?;
+    }
+    temp.as_file().sync_all()?;
+    Ok(temp)
+}
+
+fn publish_policy_file(temp: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    temp.persist(path).map(|_| ()).map_err(|e| e.error)
+}
+
+/// Sign a policy file by atomically replacing its sidecar.
+pub fn sign_policy(session_key: &SessionKey, policy_path: &Path) -> Result<(), String> {
+    let _guard = lock_policy_writes().map_err(|e| format!("lock policy writes: {e}"))?;
+    let content = fs::read_to_string(policy_path).map_err(|e| format!("read policy: {e}"))?;
+    let path = policy_path.with_extension("hmac");
     let sig = policy_hmac(session_key, &content);
-    std::fs::write(&hmac_path, &sig).map_err(|e| format!("write hmac: {e}"))?;
+    let temp = stage_policy_file(&path, sig.as_bytes()).map_err(|e| format!("write hmac: {e}"))?;
+    publish_policy_file(temp, &path).map_err(|e| format!("publish hmac: {e}"))?;
     Ok(())
+}
+
+fn restore_sidecar(path: &Path, backup: Option<tempfile::NamedTempFile>) -> io::Result<()> {
+    match backup {
+        Some(temp) => publish_policy_file(temp, path),
+        None => fs::remove_file(path),
+    }
+}
+
+fn backup_sidecar(path: &Path) -> io::Result<Option<tempfile::NamedTempFile>> {
+    match fs::read(path) {
+        Ok(contents) => stage_policy_file(path, &contents).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Stage every explicit signature before publishing any. A failed publish rolls
+/// back sidecars already replaced by this invocation.
+pub(crate) fn sign_policy_files(session_key: &SessionKey, paths: &[&Path]) -> Result<(), String> {
+    let _guard = lock_policy_writes().map_err(|e| format!("lock policy writes: {e}"))?;
+    let files = paths
+        .iter()
+        .map(|path| {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let directory = fs::canonicalize(parent)
+                .map_err(|e| format!("read directory for {}: {e}", path.display()))?;
+            let name = path
+                .file_name()
+                .ok_or_else(|| format!("invalid file path {}", path.display()))?;
+            Ok(directory.join(name))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut staged = Vec::new();
+    let mut destinations = std::collections::HashMap::new();
+    for file in &files {
+        let sidecar = file.with_extension("hmac");
+        if files.contains(&sidecar) {
+            return Err(format!(
+                "{} is also a signature destination",
+                sidecar.display()
+            ));
+        }
+        if let Some(previous) = destinations.insert(sidecar.clone(), file) {
+            if previous == file {
+                continue;
+            }
+            return Err(format!(
+                "multiple files share the sidecar {}",
+                sidecar.display()
+            ));
+        }
+        let info =
+            fs::metadata(file).map_err(|e| format!("read policy {}: {e}", file.display()))?;
+        if !info.is_file() {
+            return Err(format!("{} is not a regular file", file.display()));
+        }
+        let content = fs::read(file).map_err(|e| format!("read policy {}: {e}", file.display()))?;
+        let sig = policy_hmac(session_key, &content);
+        let temp = stage_policy_file(&sidecar, sig.as_bytes())
+            .map_err(|e| format!("stage signature {}: {e}", sidecar.display()))?;
+        let backup = backup_sidecar(&sidecar)
+            .map_err(|e| format!("back up signature {}: {e}", sidecar.display()))?;
+        staged.push((sidecar, temp, backup));
+    }
+    let mut published: Vec<(PathBuf, Option<tempfile::NamedTempFile>)> = Vec::new();
+    for (path, temp, backup) in staged {
+        if let Err(e) = publish_policy_file(temp, &path) {
+            let mut error = format!("publish signature {}: {e}", path.display());
+            while let Some((path, backup)) = published.pop() {
+                if let Err(e) = restore_sidecar(&path, backup) {
+                    error.push_str(&format!(". Could not restore {}: {e}", path.display()));
+                }
+            }
+            return Err(error);
+        }
+        published.push((path, backup));
+    }
+    Ok(())
+}
+
+/// Publish YAML and its signature while the caller holds the policy writer lock.
+/// Returns whether the previous signature remains accepted after the commit.
+#[cfg(feature = "mcp")]
+pub(crate) fn publish_policy_edit(
+    path: &Path,
+    yaml: &str,
+    signing: Option<(&SessionKey, Option<&str>)>,
+) -> io::Result<bool> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let next_yaml = stage_policy_file(path, yaml.as_bytes())?;
+    let Some((key, previous)) = signing else {
+        publish_policy_file(next_yaml, path)?;
+        return Ok(false);
+    };
+
+    // Reject a file changed outside the MCP server after the edit was prepared.
+    let on_disk = match fs::read_to_string(path) {
+        Ok(contents) => Some(contents),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if on_disk.as_deref() != previous {
+        return Err(io::Error::other(
+            "policy file changed while preparing the edit",
+        ));
+    }
+
+    let sidecar = path.with_extension("hmac");
+    let next_sig = policy_hmac(key, yaml);
+    let previous_sig = previous.map(|contents| policy_hmac(key, contents));
+    let final_sig = stage_policy_file(&sidecar, next_sig.as_bytes())?;
+    let (before_commit, backup, cleanup) = match previous_sig {
+        Some(previous) if previous != next_sig => {
+            let bridge = format!("{previous}\n{next_sig}");
+            let backup = stage_policy_file(&sidecar, previous.as_bytes())?;
+            (
+                stage_policy_file(&sidecar, bridge.as_bytes())?,
+                Some(backup),
+                Some(final_sig),
+            )
+        }
+        Some(_) => {
+            publish_policy_file(next_yaml, path)?;
+            return Ok(publish_policy_file(final_sig, &sidecar).is_err());
+        }
+        None => (final_sig, backup_sidecar(&sidecar)?, None),
+    };
+    publish_policy_file(before_commit, &sidecar)?;
+    // Replacing the YAML commits the edit. Both revisions verify until then,
+    // and the new revision still verifies if narrowing the sidecar fails.
+    if let Err(e) = publish_policy_file(next_yaml, path) {
+        let _ = restore_sidecar(&sidecar, backup);
+        return Err(e);
+    }
+    Ok(cleanup.is_some_and(|temp| publish_policy_file(temp, &sidecar).is_err()))
 }
 
 // === Credential Metadata ===

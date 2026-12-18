@@ -54,6 +54,7 @@ jobs:
           python3 tests/test_pr15_behavior.py || status=1
           python3 tests/test_ensure_behavior.py || status=1
           python3 tests/test_mcp_behavior.py || status=1
+          python3 tests/test_policy_integrity.py || status=1
           exit "${status}"
       - name: Verify packaged source and embedded adapter
         run: cargo +stable package --locked
