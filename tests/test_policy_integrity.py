@@ -105,7 +105,7 @@ def stop_process(proc):
     try:
         proc.wait(timeout=5)
     except Exception:
-        proc.send_signal(signal.SIGTERM)
+        proc.send_signal(signal.SIGKILL)
         proc.wait(timeout=5)
 
 
@@ -207,11 +207,20 @@ class PolicyIntegrity(unittest.TestCase):
             'LANG': 'C',
         }
 
-    def _cleanup_tmp(self):
+    def _restore_write_bits(self):
         try:
             os.chmod(self.sdir, 0o755)
         except OSError:
             pass
+        for path in (self.policy, self.rules):
+            if os.path.isfile(path):
+                try:
+                    os.chmod(path, 0o644)
+                except OSError:
+                    pass
+
+    def _cleanup_tmp(self):
+        self._restore_write_bits()
         shutil.rmtree(self.tmp, True)
 
     def write(self, path, data):
@@ -586,20 +595,24 @@ class PolicyIntegrity(unittest.TestCase):
         the change was not saved.
 
         Falsifier: the tool reports success, or isError is false, after the
-        policy directory is made unwritable.
+        policy directory and existing YAML files are made unwritable.
         cites: task.txt M1
         """
+        if os.geteuid() == 0:
+            self.skipTest('permission bits do not prevent writes when running as root')
         self.write_unsigned_policy('')
         before = self.yaml_blob()
         client = self.start_mcp()
         os.chmod(self.sdir, 0o555)
+        os.chmod(self.policy, 0o444)
+        os.chmod(self.rules, 0o444)
         result = self.mcp_call(
             client, 'signet_set_limit', {'category': 'books', 'max_amount': 12}
         )
         self.assertTrue(result.get('isError', False), result)
         text = self.mcp_text(result).lower()
         self.assertIn('not saved', text, self.mcp_text(result))
-        os.chmod(self.sdir, 0o755)
+        self._restore_write_bits()
         self.assertEqual(self.yaml_blob(), before)
         self.assertNotIn(LIMIT_RULE, self.yaml_blob())
 
