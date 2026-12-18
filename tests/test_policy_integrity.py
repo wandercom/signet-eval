@@ -212,7 +212,7 @@ class PolicyIntegrity(unittest.TestCase):
             os.chmod(self.sdir, 0o755)
         except OSError:
             pass
-        for path in (self.policy, self.rules):
+        for path in (self.policy, self.rules, self.policy_hmac, self.rules_hmac):
             if os.path.isfile(path):
                 try:
                     os.chmod(path, 0o644)
@@ -653,20 +653,21 @@ class PolicyIntegrity(unittest.TestCase):
         self.assertEqual(self.yaml_blob(), before)
         self.assertNotIn(LIMIT_RULE, self.yaml_blob())
 
-    def test_m2_sidecar_directory_reports_saved_but_not_signed(self):
-        """M2: YAML write succeeds, sidecar path is a directory, isError names
-        the saved-but-unsigned file.
+    def test_m2_readonly_sidecar_reports_saved_but_not_signed(self):
+        """M2: existing signatures still verify, but the sidecar files are
+        read-only so the new signature cannot be written. isError names the
+        saved-but-unsigned file.
 
         Falsifier: mutation reports success even though the HMAC sidecar cannot
-        be written.
+        be rewritten.
         cites: task.txt M2
         """
+        if os.geteuid() == 0:
+            self.skipTest('permission bits do not prevent writes when running as root')
         self.prepare_signed(rules='')
         client = self.start_mcp()
-        for path in (self.policy_hmac, self.rules_hmac):
-            if os.path.lexists(path):
-                os.remove(path)
-            os.mkdir(path)
+        os.chmod(self.policy_hmac, 0o444)
+        os.chmod(self.rules_hmac, 0o444)
         result = self.mcp_call(
             client, 'signet_set_limit', {'category': 'books', 'max_amount': 12}
         )
@@ -683,6 +684,7 @@ class PolicyIntegrity(unittest.TestCase):
             if name in text
         ]
         self.assertTrue(named, 'error text does not name the unsigned file: %r' % text)
+        self._restore_write_bits()
 
     def test_m2_missing_session_key_reports_saved_but_not_signed(self):
         """M2: removing .session_key while vault.meta stays makes signing fail.
