@@ -604,7 +604,11 @@ pub fn deny_policy_integrity(adapter: HookAdapter, paths: &[&Path]) -> i32 {
     };
     let files: Vec<_> = paths
         .iter()
-        .map(|path| crate::vault::absolute_policy_path(path).display().to_string())
+        .map(|path| {
+            crate::vault::absolute_policy_path(path)
+                .display()
+                .to_string()
+        })
         .collect();
     let reason = format!(
         "Policy integrity check failed for {}. Review the affected files, then re-sign them from your own terminal with `{}`.",

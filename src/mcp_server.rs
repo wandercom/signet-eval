@@ -99,7 +99,11 @@ impl PolicyEdit {
             .map_err(|e| save_error(&self.path, &e))
     }
 
-    fn save(&self, value: &(impl serde::Serialize + ?Sized), reply: String) -> Result<String, String> {
+    fn save(
+        &self,
+        value: &(impl serde::Serialize + ?Sized),
+        reply: String,
+    ) -> Result<String, String> {
         Ok(save_reply(reply, self.publish(value)?))
     }
 }
@@ -582,7 +586,10 @@ fn handle_remove_rule(args: &serde_json::Map<String, Value>) -> Result<String, S
     if user_rules.len() == before {
         return Ok(format!("Rule '{name}' not found in user rules."));
     }
-    edit.save(&user_rules, format!("Removed rule '{name}' from user rules."))
+    edit.save(
+        &user_rules,
+        format!("Removed rule '{name}' from user rules."),
+    )
 }
 
 fn handle_set_limit(args: &serde_json::Map<String, Value>) -> Result<String, String> {
