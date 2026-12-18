@@ -12,7 +12,7 @@ mod mcp_proxy;
 mod mcp_server;
 
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(
@@ -79,8 +79,11 @@ enum Command {
     },
     /// Reset session — clears spending counters for the current session
     ResetSession,
-    /// Sign the policy file (HMAC integrity protection)
-    Sign,
+    /// HMAC-sign the specified files, or the configured policy files and inject allowlist
+    Sign {
+        #[arg(value_name = "FILE")]
+        files: Vec<PathBuf>,
+    },
     /// Unlock vault and refresh session key
     Unlock,
     /// Validate the policy file
@@ -175,6 +178,47 @@ fn secret_mask_status() -> String {
     }
 }
 
+fn report_policy_readiness(key: Option<&vault::SessionKey>, paths: [&Path; 2]) {
+    let Some(key) = key else {
+        if vault::vault_exists() {
+            for path in paths {
+                let state = match std::fs::metadata(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent",
+                    _ => "cannot verify (vault locked)",
+                };
+                println!("  {}: {state}", vault::absolute_policy_path(path).display());
+            }
+            println!(
+                "Run `{} unlock` from your own terminal, then run `{} status` again. MCP policy edits are refused until the vault is unlocked.",
+                env!("CARGO_BIN_NAME"),
+                env!("CARGO_BIN_NAME"),
+            );
+        } else {
+            println!("Policy signatures are not checked without a vault.");
+        }
+        return;
+    };
+
+    let mut failed = Vec::new();
+    for path in paths {
+        let state = match vault::read_verified_policy(key, path) {
+            Ok(Some(_)) => "verified",
+            Ok(None) => "absent",
+            Err(failure) => {
+                failed.push(path);
+                failure.state()
+            }
+        };
+        println!("  {}: {state}", vault::absolute_policy_path(path).display());
+    }
+    if !failed.is_empty() {
+        println!(
+            "With enforcement enabled, the hook will deny every tool call until the affected files are reviewed and signed. Review them, then run `{}` from your own terminal.",
+            vault::policy_sign_command(&failed),
+        );
+    }
+}
+
 fn run() -> i32 {
     let cli = Cli::parse();
     let policy_path = expand_home(&cli.policy_path);
@@ -193,20 +237,27 @@ fn run() -> i32 {
         }
         None | Some(Command::Eval) => {
             let v = vault::try_load_vault();
-            // Verify existing policy files when the vault key is available.
-            if let Some(ref vault) = v {
-                if policy_path.exists()
-                    && !vault::verify_policy_integrity(vault.session_key(), &policy_path)
-                {
-                    return hook::deny_policy_integrity(adapter, &policy_path);
+            let compiled = if let Some(ref vault) = v {
+                let policy = vault::read_verified_policy(vault.session_key(), &policy_path);
+                let rules = vault::read_verified_policy(vault.session_key(), &rules_path);
+                match (policy, rules) {
+                    (Ok(policy), Ok(rules)) => {
+                        policy::compile_policy_sources(policy.as_deref(), rules.as_deref())
+                    }
+                    (policy, rules) => {
+                        let failed: Vec<_> = [
+                            (policy.is_err(), policy_path.as_path()),
+                            (rules.is_err(), rules_path.as_path()),
+                        ]
+                        .into_iter()
+                        .filter_map(|(failed, path)| failed.then_some(path))
+                        .collect();
+                        return hook::deny_policy_integrity(adapter, &failed);
+                    }
                 }
-                if rules_path.exists()
-                    && !vault::verify_policy_integrity(vault.session_key(), &rules_path)
-                {
-                    return hook::deny_policy_integrity(adapter, &rules_path);
-                }
-            }
-            let compiled = policy::load_merged_policy(&policy_path, &rules_path);
+            } else {
+                policy::load_merged_policy(&policy_path, &rules_path)
+            };
             hook::run_hook_with_adapter(&compiled, v.as_ref(), adapter)
         }
         Some(Command::Init) => {
@@ -278,6 +329,10 @@ fn run() -> i32 {
                     match vault::setup_vault(&pass) {
                         Ok(_) => {
                             println!("Vault created. Session key cached.");
+                            report_policy_readiness(
+                                vault::cached_session_key().as_ref(),
+                                [&policy_path, &rules_path],
+                            );
                             0
                         }
                         Err(e) => {
@@ -325,7 +380,12 @@ fn run() -> i32 {
                 }
             }
 
-            match vault::try_load_vault() {
+            let vault = vault::try_load_vault();
+            report_policy_readiness(
+                vault.as_ref().map(vault::Vault::session_key),
+                [&policy_path, &rules_path],
+            );
+            match vault {
                 Some(v) => {
                     let spend = v.session_spend("");
                     let creds = v.list_credentials();
@@ -349,6 +409,10 @@ fn run() -> i32 {
                             }
                         }
                     }
+                    0
+                }
+                None if vault::vault_exists() => {
+                    println!("\nVault: locked");
                     0
                 }
                 None => {
@@ -509,7 +573,26 @@ fn run() -> i32 {
                 1
             }
         },
-        Some(Command::Sign) => match vault::try_load_vault() {
+        Some(Command::Sign { files }) if !files.is_empty() => {
+            let Some(key) = vault::cached_session_key() else {
+                eprintln!("Vault not set up or locked (needed for signing key).");
+                return 1;
+            };
+            let paths: Vec<_> = files.iter().map(PathBuf::as_path).collect();
+            match vault::sign_policy_files(&key, &paths) {
+                Ok(()) => {
+                    for path in paths {
+                        println!("Signed: {}", path.display());
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("Error signing files: {e}");
+                    1
+                }
+            }
+        }
+        Some(Command::Sign { .. }) => match vault::try_load_vault() {
             Some(v) => {
                 let mut ok = true;
                 match vault::sign_policy(v.session_key(), &policy_path) {

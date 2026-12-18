@@ -598,15 +598,18 @@ fn input_event(adapter: HookAdapter, input: &Value) -> HookEvent {
     )
 }
 
-pub fn deny_policy_integrity(adapter: HookAdapter, path: &Path) -> i32 {
+pub fn deny_policy_integrity(adapter: HookAdapter, paths: &[&Path]) -> i32 {
     let Some(raw_input) = read_active_hook_input(adapter) else {
         return 0;
     };
-    let absolute_path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let files: Vec<_> = paths
+        .iter()
+        .map(|path| crate::vault::absolute_policy_path(path).display().to_string())
+        .collect();
     let reason = format!(
-        "Policy integrity check failed for {}. Review this file and re-sign it from your own terminal with `{} sign`.",
-        absolute_path.display(),
-        env!("CARGO_BIN_NAME"),
+        "Policy integrity check failed for {}. Review the affected files, then re-sign them from your own terminal with `{}`.",
+        files.join(", "),
+        crate::vault::policy_sign_command(paths),
     );
     eprintln!("{}", crate::redaction::text(&reason));
     emit_deny(adapter, input_event(adapter, &raw_input), &reason);

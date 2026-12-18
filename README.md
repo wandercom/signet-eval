@@ -437,6 +437,13 @@ signet-eval log                        # recent action log
 signet-eval unlock                     # refresh session after timeout
 ```
 
+After creating a vault or upgrading an existing installation, run the
+[status command](#all-commands) to check each configured policy file. Review
+any unsigned or mismatched file, then run the printed signing command from
+your own terminal. Setup and status report signature readiness without signing
+the files. If the vault is locked, unlock it from your own terminal and rerun
+status. MCP policy edits require the vault key when a vault is configured.
+
 Credentials support scoped access via `request_capability`: domain restrictions, purpose constraints, per-use amount caps, and one-time tokens that auto-invalidate after a single use.
 
 Spending limits use the vault ledger — each tool call that spends money is logged, and `spend_plus_amount_gt()` checks cumulative totals before allowing the next purchase.
@@ -466,8 +473,11 @@ These rules are:
 - **Reserved-name reconciled** — Built-in rule names are owned by the binary; host-specific system rules must use distinct names, while user rules remain the supported override layer for unlocked defaults
 - **HMAC-backed** — When the vault key is loaded, the hook denies tool calls if
   an existing `policy.yaml` or `rules.yaml` has a missing or mismatched signature.
-  The denial names the file. Review it and re-sign it from your own terminal
-  with the [sign command](#all-commands).
+  The denial lists all affected paths, including any configured with
+  `--policy-path` or `--rules-path`. Review those files and run the printed
+  [sign command](#all-commands) from your own terminal. Pass file paths to the
+  sign command to sign exactly those files. Calling it without paths signs the
+  configured system policy, plus the rules file and inject allowlist when present.
 
 ## MCP Management Server
 
@@ -497,12 +507,17 @@ claude mcp add --scope user --transport stdio signet -- signet-eval serve
 | `signet_sign_policy` | HMAC-sign the policy file |
 | `signet_reset_session` | Clear spending counters |
 
-MCP policy edits auto-sign the file they save when a vault is configured. With
-the vault key loaded, an existing file must pass its signature check before MCP
-will save changes. If verification, saving, or signing fails, the tool returns
-an MCP error and says whether the edit was saved. For a failed integrity check
-or a saved but unsigned edit, review the named file and re-sign it from your
-own terminal with the [sign command](#all-commands).
+With a vault configured, MCP policy edits require an unlocked vault and a valid
+signature on any existing file. If a check fails, MCP returns an error before
+saving. Review the named file and run the printed signing command for an
+integrity error, or unlock the vault from your own terminal for a locked-vault
+error.
+
+MCP publishes a signed edit by replacing the policy file after preparing its
+signature. The previous revision stays valid until the replacement. If the
+server cannot remove the previous signature after the replacement, the edit
+still succeeds and the reply explains that the prior signature remains
+accepted until the next save or sign.
 
 ## MCP Proxy
 
