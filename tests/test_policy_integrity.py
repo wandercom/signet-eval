@@ -9,6 +9,7 @@ tests/test_mcp_behavior.py.
 Each test uses a disposable HOME and SIGNET_DIR. The suite never reads the
 contributor's home policy directory, live credentials, or an installed binary.
 """
+import fcntl
 import json
 import os
 import pty
@@ -18,6 +19,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import termios
 import threading
 import time
 import unittest
@@ -106,9 +108,13 @@ def stop_process(proc):
     proc.send_signal(signal.SIGTERM)
     try:
         proc.wait(timeout=5)
+        return
     except Exception:
         proc.send_signal(signal.SIGKILL)
+    try:
         proc.wait(timeout=5)
+    except Exception:
+        pass
 
 
 class MCPClient:
@@ -286,30 +292,34 @@ class PolicyIntegrity(unittest.TestCase):
 
     def run_with_tty(self, extra, replies, timeout=SETUP_TIMEOUT):
         argv = self.cli_args(extra)
-        pid, master = pty.fork()
-        if pid == 0:
-            try:
-                os.chdir(self.cwd)
-                os.execve(BIN, argv, self.env)
-            except Exception:
-                os._exit(127)
+        master, slave = pty.openpty()
+        proc = None
         output = b''
         sent = 0
-        deadline = time.monotonic() + timeout
-        status = None
+        timed_out = False
+
+        def _attach_ctty():
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
         try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                cwd=self.cwd,
+                env=self.env,
+                start_new_session=True,
+                preexec_fn=_attach_ctty,
+            )
+            os.close(slave)
+            slave = None
+            deadline = time.monotonic() + timeout
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    os.close(master)
-                    master = None
-                    try:
-                        os.waitpid(pid, 0)
-                    except ChildProcessError:
-                        pass
-                    raise AssertionError(
-                        'timeout driving %s under pty; output=%r' % (extra, output[-500:])
-                    )
+                    timed_out = True
+                    break
                 ready, _, _ = select.select([master], [], [], min(remaining, 0.5))
                 if master in ready:
                     try:
@@ -325,9 +335,7 @@ class PolicyIntegrity(unittest.TestCase):
                         while sent < len(replies) and sent < prompts:
                             os.write(master, (replies[sent] + '\n').encode())
                             sent += 1
-                waited = os.waitpid(pid, os.WNOHANG)
-                if waited[0] == pid:
-                    status = waited[1]
+                if proc.poll() is not None:
                     while True:
                         drain, _, _ = select.select([master], [], [], 0)
                         if master not in drain:
@@ -340,15 +348,29 @@ class PolicyIntegrity(unittest.TestCase):
                             break
                         output += chunk
                     break
-            if status is None:
-                _, status = os.waitpid(pid, 0)
+            if proc.poll() is None:
+                stop_process(proc)
+        except Exception:
+            if proc is not None:
+                stop_process(proc)
+            raise
         finally:
-            if master is not None:
+            if slave is not None:
                 try:
-                    os.close(master)
+                    os.close(slave)
                 except OSError:
                     pass
-        code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
+            try:
+                os.close(master)
+            except OSError:
+                pass
+            if proc is not None and proc.poll() is None:
+                stop_process(proc)
+        if timed_out:
+            raise AssertionError(
+                'timeout driving %s under pty; output=%r' % (extra, output[-500:])
+            )
+        code = proc.returncode if proc is not None and proc.returncode is not None else -1
         text = output.decode('utf-8', 'replace')
         self.assertEqual(
             sent,
@@ -907,6 +929,26 @@ class PolicyIntegrity(unittest.TestCase):
             reason,
             'hook rejected the signed edit as an integrity failure: %r' % reason,
         )
+
+    def test_m3_policy_edit_does_not_resign_rules(self):
+        """M3: a successful policy.yaml edit must not re-sign rules.yaml.
+
+        Falsifier: set_limit rewrites an invalid rules.hmac, so a later hook
+        no longer integrity-denies rules.yaml.
+        cites: task.txt M3
+        """
+        self.prepare_signed(rules='')
+        self.write(self.rules_hmac, 'invalid\n')
+        invalid = self.read_bytes(self.rules_hmac)
+        client = self.start_mcp()
+        result = self.mcp_call(
+            client, 'signet_set_limit', {'category': 'books', 'max_amount': 12}
+        )
+        self.assertFalse(result.get('isError', False), result)
+        self.assertEqual(self.read_bytes(self.rules_hmac), invalid)
+        self.assertIn(LIMIT_RULE, self.read_text(self.policy))
+        denied = self.hook(claude_payload(BENIGN_CMD))
+        self.assert_integrity_deny('claude', denied, self.rules)
 
     def test_m4_sign_policy_unwritable_sidecar_is_error(self):
         """M4: the MCP sign-policy tool that cannot write its sidecar returns isError.
