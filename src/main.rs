@@ -189,7 +189,7 @@ fn report_policy_readiness(key: Option<&vault::SessionKey>, paths: [&Path; 2]) {
                 println!("  {}: {state}", vault::absolute_policy_path(path).display());
             }
             println!(
-                "Run `{} unlock` from your own terminal, then run `{} status` again. MCP policy edits are refused until the vault is unlocked.",
+                "With enforcement enabled, hook calls are denied until the vault is unlocked. Run `{} unlock` from your own terminal, then run `{} status` again. MCP policy edits are refused until the vault is unlocked.",
                 env!("CARGO_BIN_NAME"),
                 env!("CARGO_BIN_NAME"),
             );
@@ -255,6 +255,14 @@ fn run() -> i32 {
                         return hook::deny_policy_integrity(adapter, &failed);
                     }
                 }
+            } else if vault::vault_exists() {
+                return hook::deny_policy_unavailable(
+                    adapter,
+                    &format!(
+                        "The vault is configured but locked, so the policy files cannot be verified. Run `{} unlock` from your own terminal.",
+                        env!("CARGO_BIN_NAME"),
+                    ),
+                );
             } else {
                 policy::load_merged_policy(&policy_path, &rules_path)
             };

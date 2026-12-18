@@ -5,12 +5,16 @@
 ### Upgrade
 - With a configured vault, run the [status command](README.md#all-commands)
   after upgrading. Review any unsigned or mismatched policy files and use
-  the printed command to sign them from your own terminal.
+  the printed command to sign them from your own terminal. With enforcement
+  enabled, a locked vault now blocks tool calls until unlocked. Run the
+  [unlock command](README.md#all-commands) from your own terminal.
 
 ### Fixed
 - Hooks deny tool calls when a loaded vault detects a missing or mismatched
   signature for `policy.yaml` or `rules.yaml`. The denial names all affected
   paths and gives the exact command to run after reviewing those files.
+- Hooks deny tool calls when a configured vault is locked and direct the
+  operator to unlock it from their own terminal.
 - MCP policy edits refuse to save when the vault is locked or the existing
   file fails signature verification. Signed revisions remain verifiable during
   publication. Explicit MCP signing reports failures as errors.

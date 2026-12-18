@@ -599,9 +599,6 @@ fn input_event(adapter: HookAdapter, input: &Value) -> HookEvent {
 }
 
 pub fn deny_policy_integrity(adapter: HookAdapter, paths: &[&Path]) -> i32 {
-    let Some(raw_input) = read_active_hook_input(adapter) else {
-        return 0;
-    };
     let files: Vec<_> = paths
         .iter()
         .map(|path| {
@@ -615,8 +612,15 @@ pub fn deny_policy_integrity(adapter: HookAdapter, paths: &[&Path]) -> i32 {
         files.join(", "),
         crate::vault::policy_sign_command(paths),
     );
-    eprintln!("{}", crate::redaction::text(&reason));
-    emit_deny(adapter, input_event(adapter, &raw_input), &reason);
+    deny_policy_unavailable(adapter, &reason)
+}
+
+pub fn deny_policy_unavailable(adapter: HookAdapter, reason: &str) -> i32 {
+    let Some(raw_input) = read_active_hook_input(adapter) else {
+        return 0;
+    };
+    eprintln!("{}", crate::redaction::text(reason));
+    emit_deny(adapter, input_event(adapter, &raw_input), reason);
     0
 }
 

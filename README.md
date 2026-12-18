@@ -441,8 +441,9 @@ After creating a vault or upgrading an existing installation, run the
 [status command](#all-commands) to check each configured policy file. Review
 any unsigned or mismatched file, then run the printed signing command from
 your own terminal. Setup and status report signature readiness without signing
-the files. If the vault is locked, unlock it from your own terminal and rerun
-status. MCP policy edits require the vault key when a vault is configured.
+the files. A locked vault blocks tool calls while enforcement is enabled and
+blocks MCP policy edits. Run the [unlock command](#all-commands) from your own
+terminal, then rerun status.
 
 Credentials support scoped access via `request_capability`: domain restrictions, purpose constraints, per-use amount caps, and one-time tokens that auto-invalidate after a single use.
 
@@ -478,6 +479,8 @@ These rules are:
   [sign command](#all-commands) from your own terminal. Pass file paths to the
   sign command to sign exactly those files. Calling it without paths signs the
   configured system policy, plus the rules file and inject allowlist when present.
+  When a configured vault is locked, the hook blocks tool calls while enforcement
+  is enabled. Run the [unlock command](#all-commands) from your own terminal.
 
 ## MCP Management Server
 
