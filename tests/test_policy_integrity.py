@@ -2,8 +2,8 @@
 """Independent acceptance tests for fail-closed policy HMAC integrity.
 
 Oracle: Factory tester brief fail-closed-integrity items H1-H5 and M1-M4,
-plus public adapter deny shapes from tests/integration_hook.rs and the MCP
-stdio contract in tests/test_mcp_behavior.py.
+Validator addition M6, public adapter deny shapes from tests/integration_hook.rs,
+and the MCP stdio contract in tests/test_mcp_behavior.py.
 
 Each test uses a disposable HOME and SIGNET_DIR. The suite never reads the
 contributor's home policy directory, live credentials, or an installed binary.
@@ -467,6 +467,43 @@ class PolicyIntegrity(unittest.TestCase):
                 parts.append(self.read_text(path))
         return '\n'.join(parts)
 
+    def add_rule_arguments(self, client):
+        tools = {t['name']: t for t in client.req('tools/list', {})['tools']}
+        self.assertIn('signet_add_rule', tools)
+        schema = tools['signet_add_rule'].get('inputSchema') or {}
+        props = schema.get('properties') or {}
+        rule = {
+            'name': 'm6_added_rule',
+            'tool_pattern': '^M6Probe$',
+            'conditions': ['true'],
+            'action': 'DENY',
+            'reason': 'm6-added-marker',
+        }
+        if not props or 'name' in props:
+            args = {k: v for k, v in rule.items() if (not props) or k in props}
+        elif len(props) == 1:
+            args = {next(iter(props)): rule}
+        else:
+            args = {k: v for k, v in rule.items() if k in props}
+        for req in schema.get('required') or []:
+            self.assertIn(
+                req,
+                args,
+                'signet_add_rule required field %s is not a public PolicyRule field' % req,
+            )
+        return args
+
+    def assert_m6_refusal(self, result, failed_path):
+        self.assertTrue(result.get('isError', False), result)
+        text = self.mcp_text(result)
+        self.assertIn('not saved', text.lower(), text)
+        named = failed_path in text or os.path.basename(failed_path) in text
+        self.assertTrue(named, 'error text does not name %s: %r' % (failed_path, text))
+
+    def assert_hook_integrity_deny(self, failed_path):
+        out = self.hook(claude_payload(BENIGN_CMD))
+        self.assert_integrity_deny('claude', out, failed_path)
+
     # --- H5 positive controls -------------------------------------------------
 
     def test_h5_no_vault_unsigned_files_are_evaluated(self):
@@ -719,6 +756,134 @@ class PolicyIntegrity(unittest.TestCase):
             os.path.isdir(self.policy_hmac),
             'sign replaced the sidecar directory',
         )
+
+    # --- M6 refuse mutation of HMAC-mismatched files -------------------------
+
+    def _m6_refuse_rules(self, break_sidecar):
+        self.prepare_signed(rules='')
+        if break_sidecar:
+            os.remove(self.rules_hmac)
+        else:
+            with open(self.rules, 'a') as f:
+                f.write('\n# tampered-rules-before-mcp\n')
+        snap = self.snapshot_integrity_files(self.rules, self.rules_hmac)
+        client = self.start_mcp()
+        result = self.mcp_call(client, 'signet_add_rule', self.add_rule_arguments(client))
+        self.assert_m6_refusal(result, self.rules)
+        self.assert_unchanged(snap)
+        self.assert_hook_integrity_deny(self.rules)
+
+    def _m6_refuse_policy(self, break_sidecar):
+        self.prepare_signed(rules='')
+        if break_sidecar:
+            os.remove(self.policy_hmac)
+        else:
+            with open(self.policy, 'a') as f:
+                f.write('\n# tampered-policy-before-mcp\n')
+        snap = self.snapshot_integrity_files(self.policy, self.policy_hmac)
+        client = self.start_mcp()
+        result = self.mcp_call(
+            client, 'signet_set_limit', {'category': 'books', 'max_amount': 12}
+        )
+        self.assert_m6_refusal(result, self.policy)
+        self.assert_unchanged(snap)
+        self.assertNotIn(LIMIT_RULE, self.yaml_blob())
+        self.assert_hook_integrity_deny(self.policy)
+
+    def test_m6_tampered_rules_refuse_add_rule(self):
+        """M6: vault unlocked, rules.yaml tampered after signing, add_rule
+        refuses, leaves bytes unchanged, and the hook still integrity-denies.
+
+        Falsifier: add_rule rewrites or re-signs the tampered rules file.
+        cites: Validator M6
+        """
+        self._m6_refuse_rules(break_sidecar=False)
+
+    def test_m6_removed_rules_sidecar_refuse_add_rule(self):
+        """M6: vault unlocked, rules.hmac removed, add_rule refuses and does
+        not recreate the sidecar or rewrite rules.yaml.
+
+        Falsifier: add_rule writes rules.yaml or a new rules.hmac after the
+        sidecar was removed.
+        cites: Validator M6
+        """
+        self._m6_refuse_rules(break_sidecar=True)
+
+    def test_m6_tampered_policy_refuse_set_limit(self):
+        """M6: vault unlocked, policy.yaml tampered after signing, set_limit
+        refuses, leaves bytes unchanged, and the hook still integrity-denies.
+
+        Falsifier: set_limit rewrites or re-signs the tampered policy file.
+        cites: Validator M6
+        """
+        self._m6_refuse_policy(break_sidecar=False)
+
+    def test_m6_removed_policy_sidecar_refuse_set_limit(self):
+        """M6: vault unlocked, policy.hmac removed, set_limit refuses and does
+        not recreate the sidecar or rewrite policy.yaml.
+
+        Falsifier: set_limit writes policy.yaml or a new policy.hmac after the
+        sidecar was removed.
+        cites: Validator M6
+        """
+        self._m6_refuse_policy(break_sidecar=True)
+
+    def test_m6_missing_rules_file_allows_add_rule(self):
+        """M6: if rules.yaml does not exist yet, add_rule proceeds.
+
+        Falsifier: a missing rules.yaml is treated as an integrity failure and
+        the edit is refused.
+        cites: Validator M6
+        """
+        self.prepare_signed(with_rules_file=False)
+        self.assertFalse(os.path.lexists(self.rules))
+        client = self.start_mcp()
+        result = self.mcp_call(client, 'signet_add_rule', self.add_rule_arguments(client))
+        self.assertFalse(result.get('isError', False), result)
+        self.assertTrue(os.path.isfile(self.rules), 'add_rule did not create rules.yaml')
+        self.assertIn('m6_added_rule', self.read_text(self.rules))
+        allowed = self.hook(claude_payload(BENIGN_CMD))
+        self.assert_allowed('claude', allowed)
+
+    def test_m6_missing_policy_file_allows_set_limit(self):
+        """M6: if policy.yaml does not exist yet, set_limit proceeds.
+
+        Falsifier: a missing policy.yaml is treated as an integrity failure and
+        the edit is refused.
+        cites: Validator M6
+        """
+        self.write_unsigned_policy('')
+        os.remove(self.policy)
+        self.setup_vault()
+        client = self.start_mcp()
+        result = self.mcp_call(
+            client, 'signet_set_limit', {'category': 'books', 'max_amount': 12}
+        )
+        self.assertFalse(result.get('isError', False), result)
+        self.assertTrue(os.path.isfile(self.policy), 'set_limit did not create policy.yaml')
+        self.assertIn(LIMIT_RULE, self.yaml_blob())
+
+    def test_m6_no_vault_allows_mutation_of_unsigned_files(self):
+        """M6: with no vault, edits of unsigned policy/rules files proceed.
+
+        Falsifier: unsigned files without a vault cause mutating MCP tools to
+        refuse as if HMAC verification applied.
+        cites: Validator M6
+        """
+        self.write_unsigned_policy('')
+        with open(self.policy, 'a') as f:
+            f.write('\n# unsigned-no-vault\n')
+        client = self.start_mcp()
+        limit = self.mcp_call(
+            client, 'signet_set_limit', {'category': 'books', 'max_amount': 12}
+        )
+        self.assertFalse(limit.get('isError', False), limit)
+        added = self.mcp_call(client, 'signet_add_rule', self.add_rule_arguments(client))
+        self.assertFalse(added.get('isError', False), added)
+        self.assertIn(LIMIT_RULE, self.yaml_blob())
+        self.assertIn('m6_added_rule', self.yaml_blob())
+        allowed = self.hook(claude_payload(BENIGN_CMD))
+        self.assert_allowed('claude', allowed)
 
 
 if __name__ == '__main__':
