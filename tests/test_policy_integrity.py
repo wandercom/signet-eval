@@ -2,9 +2,9 @@
 """Independent acceptance tests for fail-closed policy HMAC integrity.
 
 Oracle: Factory tester brief fail-closed-integrity items H1-H5 and M1-M4,
-Validator addition M6, maintainer amendments R1/R2a/R2b/R2d/R3, public adapter
-deny shapes from tests/integration_hook.rs, and the MCP stdio contract in
-tests/test_mcp_behavior.py.
+Validator addition M6, maintainer amendments R1/R2a/R2b/R2d/R3 and H7, public
+adapter deny shapes from tests/integration_hook.rs, and the MCP stdio contract
+in tests/test_mcp_behavior.py.
 
 Each test uses a disposable HOME and SIGNET_DIR. The suite never reads the
 contributor's home policy directory, live credentials, or an installed binary.
@@ -487,6 +487,13 @@ class PolicyIntegrity(unittest.TestCase):
         self.assertIn(USER_DENY_REASON, reason, reason)
         self.assertNotIn(SIGN_CMD, reason, 'user-rule deny used the integrity reason: %r' % reason)
 
+    def assert_locked_deny(self, kind, stdout):
+        decision, reason = self.decision_and_reason(kind, stdout)
+        self.assertEqual(decision, 'deny', 'expected locked-vault deny for %s, got %r' % (kind, stdout))
+        self.assertIn('locked', reason.lower(), 'locked-vault reason missing locked: %r' % reason)
+        self.assertIn(UNLOCK_CMD, reason, 'locked-vault reason missing %r: %r' % (UNLOCK_CMD, reason))
+        self.assertNotIn(USER_DENY_REASON, reason)
+
     def snapshot_integrity_files(self, *paths):
         snap = {}
         for path in paths:
@@ -701,6 +708,54 @@ class PolicyIntegrity(unittest.TestCase):
         )
         self._deny_every_adapter(self.rules)
         self.assert_unchanged(snap)
+
+    def test_h7_locked_vault_denies_hooks_until_unlock(self):
+        """H7: vault signed, then .session_key removed: every hook call is
+        denied with a locked-vault reason containing BIN unlock; files stay
+        unchanged. After BIN unlock, a benign call is allowed again.
+
+        Falsifier: a locked vault still evaluates policy, omits unlock from
+        the reason, rewrites signed files, or stays denied after unlock.
+        cites: maintainer H7
+        """
+        self.prepare_signed()
+        self.assert_allowed('claude', self.hook(claude_payload(BENIGN_CMD)))
+        self.assertTrue(os.path.isfile(self.session_key))
+        os.remove(self.session_key)
+        self.assertTrue(os.path.isfile(self.vault_meta))
+        snap = self.snapshot_integrity_files(
+            self.policy, self.rules, self.policy_hmac, self.rules_hmac
+        )
+        for kind, extra, shape in ADAPTERS:
+            with self.subTest(adapter=kind, call='benign'):
+                out = self.hook(adapter_payload(shape, BENIGN_CMD), extra)
+                self.assert_locked_deny(shape, out)
+            with self.subTest(adapter=kind, call='would-deny'):
+                out = self.hook(adapter_payload(shape, DEFAULT_DENY_CMD), extra)
+                self.assert_locked_deny(shape, out)
+        self.assert_unchanged(snap)
+        unlock_text, unlock_code = self.run_with_tty(['unlock'], [PASSPHRASE])
+        self.assertEqual(unlock_code, 0, unlock_text[-500:])
+        self.assert_unchanged(snap)
+        allowed = self.hook(claude_payload(BENIGN_CMD))
+        self.assert_allowed('claude', allowed)
+
+    def test_h7_locked_vault_status_reports_locked_and_unlock(self):
+        """H7: with the session key gone, BIN status reports cannot verify /
+        locked and contains BIN unlock.
+
+        Falsifier: status treats the files as verified while the vault is locked.
+        cites: maintainer H7
+        """
+        self.prepare_signed()
+        os.remove(self.session_key)
+        self.assertTrue(os.path.isfile(self.vault_meta))
+        status = self.run_cli(['status'], timeout=SETUP_TIMEOUT)
+        text = status.stdout + status.stderr
+        lowered = text.lower()
+        reported = ('locked' in lowered) or ('cannot verify' in lowered) or ("can't verify" in lowered)
+        self.assertTrue(reported, 'status reports neither locked nor cannot verify: %r' % text)
+        self.assertIn(UNLOCK_CMD, text, text)
 
     def test_h3_both_files_fail_reason_names_both_sign_paths(self):
         """R2b/H3: if policy.yaml and rules.yaml both fail, the deny reason
