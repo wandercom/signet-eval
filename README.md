@@ -497,10 +497,12 @@ claude mcp add --scope user --transport stdio signet -- signet-eval serve
 | `signet_sign_policy` | HMAC-sign the policy file |
 | `signet_reset_session` | Clear spending counters |
 
-MCP policy edits auto-sign the file they save when a vault is configured. If
-saving or signing fails, the tool returns an MCP error and says whether the edit
-was saved. For a saved but unsigned edit, review the named file and re-sign it
-from your own terminal with the [sign command](#all-commands).
+MCP policy edits auto-sign the file they save when a vault is configured. With
+the vault key loaded, an existing file must pass its signature check before MCP
+will save changes. If verification, saving, or signing fails, the tool returns
+an MCP error and says whether the edit was saved. For a failed integrity check
+or a saved but unsigned edit, review the named file and re-sign it from your
+own terminal with the [sign command](#all-commands).
 
 ## MCP Proxy
 

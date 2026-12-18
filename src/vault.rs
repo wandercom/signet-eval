@@ -186,16 +186,25 @@ pub fn policy_hmac(session_key: &[u8; KEY_LEN], policy_content: &str) -> String 
 /// - No HMAC file but vault exists: false (fail closed — policy was modified without signing)
 /// - HMAC mismatch: false
 pub fn verify_policy_integrity(session_key: &[u8; KEY_LEN], policy_path: &std::path::Path) -> bool {
-    let hmac_path = policy_path.with_extension("hmac");
     let policy_content = match std::fs::read_to_string(policy_path) {
         Ok(c) => c,
         Err(_) => return true, // No policy file = ok (uses defaults)
     };
+    verify_policy_signature(session_key, policy_path, &policy_content)
+}
+
+/// Verify already-read policy contents against the file's HMAC sidecar.
+pub(crate) fn verify_policy_signature(
+    session_key: &[u8; KEY_LEN],
+    policy_path: &std::path::Path,
+    policy_content: &str,
+) -> bool {
+    let hmac_path = policy_path.with_extension("hmac");
     let expected = match std::fs::read_to_string(&hmac_path) {
         Ok(h) => h.trim().to_string(),
         Err(_) => return false, // Vault exists but no HMAC = fail closed
     };
-    let actual = policy_hmac(session_key, &policy_content);
+    let actual = policy_hmac(session_key, policy_content);
     actual == expected
 }
 

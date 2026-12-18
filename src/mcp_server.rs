@@ -43,6 +43,20 @@ fn save_policy(config: &PolicyConfig) -> Result<(), String> {
 }
 
 fn save_and_sign(path: &Path, value: &(impl serde::Serialize + ?Sized)) -> Result<(), String> {
+    if let Some(key) = vault::cached_session_key() {
+        let verified = match std::fs::read_to_string(path) {
+            Ok(contents) => vault::verify_policy_signature(&key, path, &contents),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if !verified {
+            return Err(format!(
+                "The change to {} was not saved because the file failed its integrity check. Review this file and re-sign it from your own terminal with `{} sign`.",
+                path.display(),
+                env!("CARGO_BIN_NAME"),
+            ));
+        }
+    }
+
     let write_yaml = || -> Result<(), Box<dyn std::error::Error>> {
         let yaml = serde_yaml::to_string(value)?;
         if let Some(parent) = path.parent() {
@@ -51,8 +65,7 @@ fn save_and_sign(path: &Path, value: &(impl serde::Serialize + ?Sized)) -> Resul
         std::fs::write(path, yaml)?;
         Ok(())
     };
-    write_yaml()
-        .map_err(|e| format!("The change to {} was not saved: {e}", path.display()))?;
+    write_yaml().map_err(|e| format!("The change to {} was not saved: {e}", path.display()))?;
     auto_sign(path).map_err(|e| {
         format!(
             "The edit to {} was saved but NOT signed ({e}). The hook will deny tool calls until you review this file and re-sign it from your own terminal with `{} sign`.",
