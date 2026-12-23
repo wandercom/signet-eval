@@ -49,7 +49,7 @@ class InstallModern(unittest.TestCase):
         return d, sp, before, r, last_json(r.stdout)
 
     def test_accepts_exact_274_and_280(self):
-        for v in ('2.1.274', '2.1.280'):
+        for v in ('2.1.274', '2.1.280', '2.1.352'):
             with self.subTest(version=v):
                 d, sp, _, r, out = self.install('echo "%s (Claude Code)"' % v)
                 self.assertEqual(out.get('status'), 'installed', r.stdout[-300:] + r.stderr[-300:])
@@ -72,13 +72,14 @@ class InstallModern(unittest.TestCase):
                     desc = json.load(f).get('description', '')
                 self.assertIn('2.1.274', desc)
                 self.assertIn('2.1.280', desc)
+                self.assertIn('2.1.352', desc)
                 for bad in ('2.1.274-2.1.280', '2.1.274 - 2.1.280', '2.1.274 through', '2.1.274 to 2.1.280', '>=', '2.1.27x'):
                     self.assertNotIn(bad, desc)
                 with open(ts[0]) as f:
                     self.assertIn(REV, f.read())
 
     def test_rejects_unqualified_versions_without_writes(self):
-        vers = ('2.1.273', '2.1.275', '2.1.277', '2.1.279', '2.1.281', '2.2.0', '2.1.280-beta', '2.1')
+        vers = ('2.1.273', '2.1.275', '2.1.277', '2.1.279', '2.1.281', '2.1.351', '2.1.353', '2.1.352-beta', '2.2.0', '2.1.280-beta', '2.1')
         cases = ['echo "%s (Claude Code)"' % v for v in vers]
         cases += ['echo garbage', 'echo "2.1.280 (Claude Code)"; exit 3']
         for c in cases:
