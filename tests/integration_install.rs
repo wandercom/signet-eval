@@ -106,7 +106,7 @@ fn installer_refuses_unqualified_claude_without_changing_settings() {
 
 #[test]
 fn installer_accepts_exact_qualified_builds() {
-    for version in ["2.1.274", "2.1.280"] {
+    for version in ["2.1.274", "2.1.280", "2.1.352"] {
         let dir = fixture_with_claude(version);
         assert_eq!(install(dir.path())["status"], "installed", "{version}");
     }
@@ -120,6 +120,9 @@ fn installer_refuses_unqualified_builds() {
         "2.1.277",
         "2.1.279",
         "2.1.281",
+        "2.1.351",
+        "2.1.353",
+        "2.1.352-beta",
         "2.2.0",
         "2.1.280-beta",
         "2.1",
@@ -177,12 +180,12 @@ fn installer_refuses_unowned_or_linked_plugin_directories() {
 }
 
 #[test]
-fn recovery_installer_accepts_both_qualified_hosts_preserving_disable_and_foreign_hooks() {
+fn recovery_installer_accepts_all_qualified_hosts_preserving_disable_and_foreign_hooks() {
     // R7: Validator's 2026-09-24 repair contract qualifies exact 2.1.280,
-    // preserves 2.1.274, and never broadens that qualification to unknown hosts.
-    // Mutation witness: omit either qualified version, enable enforcement during
+    // preserves 2.1.274; the exact 2.1.352 qualification must preserve the same contract.
+    // Mutation witness: omit any qualified version, enable enforcement during
     // install, or remove a foreign hook. Existing 2.1.263 refusal is a green guard.
-    for version in ["2.1.274", "2.1.280"] {
+    for version in ["2.1.274", "2.1.280", "2.1.352"] {
         let dir = fixture_with_claude(version);
         fs::create_dir(dir.path().join("state")).unwrap();
         fs::write(dir.path().join("state/disabled"), "operator-disabled").unwrap();
