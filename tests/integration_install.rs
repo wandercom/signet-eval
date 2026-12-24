@@ -180,10 +180,10 @@ fn installer_refuses_unowned_or_linked_plugin_directories() {
 }
 
 #[test]
-fn recovery_installer_accepts_both_qualified_hosts_preserving_disable_and_foreign_hooks() {
+fn recovery_installer_accepts_all_qualified_hosts_preserving_disable_and_foreign_hooks() {
     // R7: Validator's 2026-09-24 repair contract qualifies exact 2.1.280,
     // preserves 2.1.274; the exact 2.1.352 qualification must preserve the same contract.
-    // Mutation witness: omit either qualified version, enable enforcement during
+    // Mutation witness: omit any qualified version, enable enforcement during
     // install, or remove a foreign hook. Existing 2.1.263 refusal is a green guard.
     for version in ["2.1.274", "2.1.280", "2.1.352"] {
         let dir = fixture_with_claude(version);

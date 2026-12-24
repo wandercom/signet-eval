@@ -48,7 +48,7 @@ class InstallModern(unittest.TestCase):
                            capture_output=True, text=True, timeout=15)
         return d, sp, before, r, last_json(r.stdout)
 
-    def test_accepts_exact_274_and_280(self):
+    def test_accepts_exact_qualified_builds(self):
         for v in ('2.1.274', '2.1.280', '2.1.352'):
             with self.subTest(version=v):
                 d, sp, _, r, out = self.install('echo "%s (Claude Code)"' % v)

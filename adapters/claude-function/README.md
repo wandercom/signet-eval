@@ -9,7 +9,7 @@ The adapter targets the early-access API emitted by Claude Code **2.1.274** and
 **2.1.280** with `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1`; it also supports
 **2.1.352**, where the host enables mods by default. The installer accepts
 only these three exact builds, not a version range. The 3.13.0 recovery adapter passed real-host
-fixtures on both builds with isolated configuration and a synthetic provider:
+fixtures on the historical exact 2.1.274 and 2.1.280 builds with isolated configuration and a synthetic provider:
 installed-plugin behavior, confirmed disablement, disable-during-call, policy
 refusal detail, and shell error detail with exactly one observable execution.
 The callback contract also passes 56 recovery and 8 host-error checks. A
