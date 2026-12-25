@@ -1827,33 +1827,45 @@ fn reads_secret_file(call: &ToolCall) -> bool {
     })
 }
 
-/// Fields that carry a command to run, across hook adapters.
-const COMMAND_FIELDS: &[&str] = &["command", "cmd", "CommandLine", "args", "argv"];
+/// Native file edits whose whole input is known: the one field that names the target,
+/// and the fields that only carry text to store. Nothing else is spared.
+const KNOWN_FILE_EDITS: &[(&str, &str, &[&str])] = &[
+    ("Write", "file_path", &["content"]),
+    (
+        "Edit",
+        "file_path",
+        &["old_string", "new_string", "replace_all"],
+    ),
+    ("MultiEdit", "file_path", &["edits"]),
+    (
+        "NotebookEdit",
+        "notebook_path",
+        &["new_source", "cell_id", "cell_type", "edit_mode"],
+    ),
+];
 
-fn has_command_field(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Array(items) => items.iter().any(has_command_field),
-        serde_json::Value::Object(map) => map
-            .iter()
-            .any(|(key, item)| COMMAND_FIELDS.contains(&key.as_str()) || has_command_field(item)),
-        _ => false,
-    }
-}
-
-/// A file edit that runs no command names its target in a path field; the text it
-/// stores is not an action. Such a call concerns hook config only when a target is a
-/// settings file. A call that carries a command, or names no target, is not spared:
-/// shell text is never classified.
+/// A known native file edit stores text in the one file its path field names; that
+/// text is not an action. Such a call concerns hook config only when the path is a
+/// settings file. Every other call keeps the full-parameter check: an unknown tool or
+/// field, a patch, a command in any form, or a path that is not a plain string.
 fn file_edit_spares_hook_config(call: &ToolCall) -> bool {
-    if has_command_field(&call.parameters) {
+    let Some((_, path_field, text_fields)) = KNOWN_FILE_EDITS
+        .iter()
+        .find(|(tool, _, _)| *tool == call.tool_name)
+    else {
         return false;
-    }
-    let mut targets = Vec::new();
-    collect_action_strings(&call.parameters, &mut targets);
-    !targets.is_empty()
-        && !targets.iter().any(|target| {
-            target.contains("settings.json") || target.contains("settings.local.json")
-        })
+    };
+    let Some(input) = call.parameters.as_object() else {
+        return false;
+    };
+    let Some(path) = input.get(*path_field).and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    input
+        .keys()
+        .all(|key| key == path_field || text_fields.contains(&key.as_str()))
+        && !path.contains("settings.json")
+        && !path.contains("settings.local.json")
 }
 
 /// Fields that run a command or name a file, across hook adapters.
@@ -3271,13 +3283,22 @@ mod self_protection_tests {
                 serde_json::json!({
                     "file_path": "/tmp/work/notes.md",
                     "old_string": "a",
-                    "new_string": "see settings.local.json"
+                    "new_string": "see settings.local.json",
+                    "replace_all": false
                 }),
             ),
             (
-                "apply_patch",
+                "MultiEdit",
                 serde_json::json!({
-                    "input": "*** Begin Patch\n*** Update File: docs/notes.md\n+settings.json\n*** End Patch"
+                    "file_path": "/tmp/work/notes.md",
+                    "edits": [{ "old_string": "a", "new_string": "settings.json" }]
+                }),
+            ),
+            (
+                "NotebookEdit",
+                serde_json::json!({
+                    "notebook_path": "/tmp/work/n.ipynb",
+                    "new_source": "# settings.json"
                 }),
             ),
         ] {
@@ -3291,22 +3312,30 @@ mod self_protection_tests {
     }
 
     #[test]
-    fn test_hook_config_still_asks_for_targets_commands_and_untargeted_calls() {
+    fn test_hook_config_still_asks_outside_known_file_edits() {
         let policy = default_policy();
-        for (tool, parameters) in [
-            // A patch whose header names the settings file.
+        for (label, tool, parameters) in [
             (
-                "apply_patch",
-                serde_json::json!({
-                    "input": "*** Begin Patch\n*** Update File: .claude/settings.json\n+{}\n*** End Patch"
-                }),
+                "edit of a settings file",
+                "Write",
+                serde_json::json!({ "file_path": "/w/.claude/settings.local.json", "content": "{}" }),
             ),
-            // Shell text is never classified, whatever else the call carries.
             (
+                "shell text is never classified",
                 "Bash",
                 serde_json::json!({ "command": "echo 'mentions settings.json'" }),
             ),
             (
+                "known edit carrying an unknown field",
+                "Write",
+                serde_json::json!({
+                    "file_path": "/tmp/work/a.txt",
+                    "content": "x",
+                    "destination": "/w/.claude/settings.json"
+                }),
+            ),
+            (
+                "known edit carrying a command",
                 "Write",
                 serde_json::json!({
                     "file_path": "/tmp/work/a.txt",
@@ -3314,18 +3343,45 @@ mod self_protection_tests {
                     "hook": { "command": "true" }
                 }),
             ),
-            // No target named: nothing shows the text is only stored.
             (
+                "path that is not a plain string",
+                "Write",
+                serde_json::json!({
+                    "file_path": ["/tmp/work/a.txt", "/w/.claude/settings.json"],
+                    "content": "x"
+                }),
+            ),
+            (
+                "MCP tool with a benign path and a settings destination",
+                "mcp__files__copy",
+                serde_json::json!({ "path": "/tmp/a", "destination": "/w/.claude/settings.json" }),
+            ),
+            (
+                "working directory alone is not a target",
                 "mcp__files__put",
-                serde_json::json!({ "body": "settings.json" }),
+                serde_json::json!({ "cwd": "/tmp/work", "body": "settings.json" }),
+            ),
+            (
+                "patch under input, even with a benign header",
+                "apply_patch",
+                serde_json::json!({
+                    "input": "*** Begin Patch\n*** Update File: docs/notes.md\n+x\n  *** Update File: .claude/settings.json\n*** End Patch"
+                }),
+            ),
+            (
+                "Codex patch text arrives under command",
+                "apply_patch",
+                serde_json::json!({
+                    "command": "*** Begin Patch\n*** Update File: docs/notes.md\n+settings.json\n*** End Patch"
+                }),
             ),
         ] {
             let result = evaluate(&make_call(tool, parameters), &policy, None);
-            assert_eq!(result.decision, Decision::Ask, "{tool}");
+            assert_eq!(result.decision, Decision::Ask, "{label}");
             assert_eq!(
                 result.matched_rule.as_deref(),
                 Some("protect_hook_config"),
-                "{tool}"
+                "{label}"
             );
         }
     }
