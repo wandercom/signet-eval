@@ -313,9 +313,7 @@ pub async fn run_proxy() -> Result<(), Box<dyn std::error::Error>> {
         vault: vault::try_load_vault(),
     };
 
-    let service = rmcp::serve_server(proxy, rmcp::transport::stdio()).await?;
-    service.waiting().await?;
-    Ok(())
+    crate::mcp_server::serve_io(proxy, tokio::io::stdin(), tokio::io::stdout()).await
 }
 
 #[cfg(test)]

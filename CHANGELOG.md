@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- `signet-eval serve` and `signet-eval proxy` now reply with JSON-RPC `-32601 Method not found` to unknown pre-`initialize` stdio probes (such as Antigravity's `server/discover`) instead of exiting with `ExpectedInitializeRequest` before `initialize` can run.
 - The locked `require_kindex_engagement_before_edits` prerequisite now also counts a Factory lane's own Kindex server (`mcp__lane-kindex__tag_start`, `..._tag_resume`, `..._search`, `..._context`, `..._ask`) and Cursor's Claude-compatible names for Kindex's tag tools (`MCP:tag_start`, `MCP:tag_resume`, which carry no server name). A Cursor lane that started its Kindex tag could otherwise never edit. Generic names such as `MCP:search` still do not count.
 
 ### Added
