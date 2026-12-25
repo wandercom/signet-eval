@@ -554,7 +554,8 @@ pub fn evaluate(
         // a Bash command that reads a file can still write later in the same call.
         if rule.locked
             && rule.name == "protect_hook_config"
-            && matches!(call.tool_name.as_str(), "Read" | "Grep" | "Glob")
+            && (matches!(call.tool_name.as_str(), "Read" | "Grep" | "Glob")
+                || file_edit_spares_hook_config(call))
         {
             continue;
         }
@@ -1824,6 +1825,35 @@ fn reads_secret_file(call: &ToolCall) -> bool {
             .iter()
             .any(|file| mentions_reference_file(text, file, home.as_deref(), cwd.as_deref()))
     })
+}
+
+/// Fields that carry a command to run, across hook adapters.
+const COMMAND_FIELDS: &[&str] = &["command", "cmd", "CommandLine", "args", "argv"];
+
+fn has_command_field(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Array(items) => items.iter().any(has_command_field),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(key, item)| COMMAND_FIELDS.contains(&key.as_str()) || has_command_field(item)),
+        _ => false,
+    }
+}
+
+/// A file edit that runs no command names its target in a path field; the text it
+/// stores is not an action. Such a call concerns hook config only when a target is a
+/// settings file. A call that carries a command, or names no target, is not spared:
+/// shell text is never classified.
+fn file_edit_spares_hook_config(call: &ToolCall) -> bool {
+    if has_command_field(&call.parameters) {
+        return false;
+    }
+    let mut targets = Vec::new();
+    collect_action_strings(&call.parameters, &mut targets);
+    !targets.is_empty()
+        && !targets.iter().any(|target| {
+            target.contains("settings.json") || target.contains("settings.local.json")
+        })
 }
 
 /// Fields that run a command or name a file, across hook adapters.
@@ -3223,6 +3253,81 @@ mod self_protection_tests {
         let result = evaluate(&call, &policy, None);
         assert_eq!(result.decision, Decision::Ask);
         assert_eq!(result.matched_rule.as_deref(), Some("protect_hook_config"));
+    }
+
+    #[test]
+    fn test_file_body_naming_settings_json_is_not_a_hook_config_change() {
+        let policy = default_policy();
+        for (tool, parameters) in [
+            (
+                "Write",
+                serde_json::json!({
+                    "file_path": "/tmp/work/fixture.py",
+                    "content": "print('declared in /home/user/.claude/settings.json')"
+                }),
+            ),
+            (
+                "Edit",
+                serde_json::json!({
+                    "file_path": "/tmp/work/notes.md",
+                    "old_string": "a",
+                    "new_string": "see settings.local.json"
+                }),
+            ),
+            (
+                "apply_patch",
+                serde_json::json!({
+                    "input": "*** Begin Patch\n*** Update File: docs/notes.md\n+settings.json\n*** End Patch"
+                }),
+            ),
+        ] {
+            let result = evaluate(&make_call(tool, parameters), &policy, None);
+            assert_ne!(
+                result.matched_rule.as_deref(),
+                Some("protect_hook_config"),
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_hook_config_still_asks_for_targets_commands_and_untargeted_calls() {
+        let policy = default_policy();
+        for (tool, parameters) in [
+            // A patch whose header names the settings file.
+            (
+                "apply_patch",
+                serde_json::json!({
+                    "input": "*** Begin Patch\n*** Update File: .claude/settings.json\n+{}\n*** End Patch"
+                }),
+            ),
+            // Shell text is never classified, whatever else the call carries.
+            (
+                "Bash",
+                serde_json::json!({ "command": "echo 'mentions settings.json'" }),
+            ),
+            (
+                "Write",
+                serde_json::json!({
+                    "file_path": "/tmp/work/a.txt",
+                    "content": "settings.json",
+                    "hook": { "command": "true" }
+                }),
+            ),
+            // No target named: nothing shows the text is only stored.
+            (
+                "mcp__files__put",
+                serde_json::json!({ "body": "settings.json" }),
+            ),
+        ] {
+            let result = evaluate(&make_call(tool, parameters), &policy, None);
+            assert_eq!(result.decision, Decision::Ask, "{tool}");
+            assert_eq!(
+                result.matched_rule.as_deref(),
+                Some("protect_hook_config"),
+                "{tool}"
+            );
+        }
     }
 
     #[test]

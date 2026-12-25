@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- The locked `protect_hook_config` rule no longer asks when a file edit that runs no command merely stores text naming `settings.json` or `settings.local.json` in another file (for example a test fixture quoting a trust dialog). It still asks when a target path or patch header names a settings file, for every call that carries a command, and for calls that name no target.
 - The locked `require_kindex_engagement_before_edits` prerequisite now also counts a Factory lane's own Kindex server (`mcp__lane-kindex__tag_start`, `..._tag_resume`, `..._search`, `..._context`, `..._ask`) and Cursor's Claude-compatible names for Kindex's tag tools (`MCP:tag_start`, `MCP:tag_resume`, which carry no server name). A Cursor lane that started its Kindex tag could otherwise never edit. Generic names such as `MCP:search` still do not count.
 
 ### Added
