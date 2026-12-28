@@ -70,16 +70,20 @@ block('hook-bad-output') unless $done == $pid;
 block('hook-killed') if $status & 127;
 block('hook-missing') if $status == (127 << 8) && $output eq "exec-failed\n";
 block('hook-bad-output') if $status;
-exit 0 if $output eq "yes\n";
-if ($host eq 'claude' && $output eq "yes-allow\n") {
+# Require exactly one complete, versioned TSV record and a clean exit.
+$output =~ /\Asignet-decision-v1\t([a-z-]+)\t([^\t\r\n]*)\tend\n\z/
+    or block('hook-bad-output');
+my ($result, $detail) = ($1, $2);
+block('hook-bad-output') if length($detail) && $result ne 'decision-denied';
+exit 0 if $result eq 'yes';
+if ($host eq 'claude' && $result eq 'yes-allow') {
     print qq({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}\n);
     exit 0;
 }
-if ($output =~ /\A(settings-unreadable|no-service-address|input-unreadable|service-unreachable|service-timeout|service-bad-answer)\n\z/) {
+if ($result =~ /\A(settings-unreadable|no-service-address|input-unreadable|service-unreachable|service-timeout|service-bad-answer)\z/) {
     block($1);
 }
-if ($output =~ /\Adecision-denied:([^\n]*)\n\z/) {
-    my $detail = $1;
+if ($result eq 'decision-denied') {
     my $copy = $detail;
     my $text = eval { decode('UTF-8', $copy, FB_CROAK) };
     block('hook-bad-output') unless defined $text && length($text) <= 300

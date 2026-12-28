@@ -688,7 +688,7 @@ signet-decide --host claude|codex [--settings FILE] [--deadline SECONDS]
 
 Settings come from the first specified location among `--settings`,
 `SIGNET_DECISION_SETTINGS` and `$HOME/.signet/decision.json`.
-Set `service.socket` to your socket path. The HTTP POST path
+Set `service.socket` to an absolute Unix socket path. The HTTP POST path
 `service.path` defaults to `/access/v1/evaluation`. Optional strings
 `person`, `instruction_source.kind` and `instruction_source.ref` default
 to `unknown`, `unknown` and an empty string respectively. Nonempty
