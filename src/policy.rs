@@ -1873,15 +1873,26 @@ fn file_edit_spares_hook_config(call: &ToolCall) -> bool {
 /// `Task` is the older name of Claude Code's `Agent`. Nothing else is spared.
 const KNOWN_HELPER_LAUNCHES: &[&str] = &["Agent", "Task"];
 
-/// Input fields the Claude Code hooks reference documents for `Agent` (PreToolUse),
-/// each a plain string. None of them names a command, a file or a target.
-const HELPER_LAUNCH_FIELDS: &[&str] = &["prompt", "description", "subagent_type", "model"];
+/// Checks that a helper-launch field holds its plain type.
+type PlainType = fn(&serde_json::Value) -> bool;
 
-/// A known helper launch carrying only its documented fields runs nothing and writes
+/// Input fields of a helper launch, each with its plain type. The four strings are
+/// the ones the Claude Code hooks reference documents for `Agent` (PreToolUse);
+/// `run_in_background`, a boolean, comes from the tool's own input schema. None of
+/// them names a command, a file, a directory or a target.
+const HELPER_LAUNCH_FIELDS: &[(&str, PlainType)] = &[
+    ("prompt", serde_json::Value::is_string),
+    ("description", serde_json::Value::is_string),
+    ("subagent_type", serde_json::Value::is_string),
+    ("model", serde_json::Value::is_string),
+    ("run_in_background", serde_json::Value::is_boolean),
+];
+
+/// A known helper launch carrying only the fields listed above runs nothing and writes
 /// nothing itself: its text is instructions, not an action, so naming a settings file
 /// there changes no hook config. Whatever the helper then does arrives as separate
 /// calls that are judged in full. Every other call keeps the full-parameter check: an
-/// unknown tool or field, a value that is not its documented plain type (a nested
+/// unknown tool or field, a value that is not the field's plain type (a nested
 /// tool input, for instance), or parameters that are not an object.
 fn helper_launch_spares_hook_config(call: &ToolCall) -> bool {
     if !KNOWN_HELPER_LAUNCHES.contains(&call.tool_name.as_str()) {
@@ -1890,9 +1901,11 @@ fn helper_launch_spares_hook_config(call: &ToolCall) -> bool {
     let Some(input) = call.parameters.as_object() else {
         return false;
     };
-    input
-        .iter()
-        .all(|(key, value)| HELPER_LAUNCH_FIELDS.contains(&key.as_str()) && value.is_string())
+    input.iter().all(|(key, value)| {
+        HELPER_LAUNCH_FIELDS
+            .iter()
+            .any(|(field, is_plain)| key == field && is_plain(value))
+    })
 }
 
 /// Fields that run a command or name a file, across hook adapters.
