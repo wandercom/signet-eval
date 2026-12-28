@@ -664,3 +664,59 @@ Without OS controls, signet-eval is a speed bump, not a wall. With them, it's th
 ## License
 
 MIT
+
+## Decision-service hook
+
+For centralized authorization, register [signet-decide](hooks/signet-decide)
+for every PreToolUse event. The wrapper runs the separate `signet-eval decide`
+mode, which sends the full tool input and call metadata to a trusted local
+AuthZEN service over a Unix socket. It uses no local rules, vault or cache.
+Only HTTP 200 with a single top-level boolean `decision` of `true` permits
+the call. Codex receives silent success. Claude Code receives an explicit
+allow by default. Set `claude.on_yes` to `prompt` to keep Claude Code's own
+permission flow after a yes.
+
+Put the executable wrapper and binary on PATH, or use an absolute wrapper
+path and set `SIGNET_EVAL_BINARY` to the binary path. The wrapper uses system
+Perl. Adapt the [Claude Code](hooks/decision-claude-hooks.json) or
+[Codex](hooks/decision-codex-hooks.json) registration and the
+[example settings](examples/decision.json). Nothing installs itself.
+
+```text
+signet-decide --host claude|codex [--settings FILE] [--deadline SECONDS]
+```
+
+Settings come from the first specified location among `--settings`,
+`SIGNET_DECISION_SETTINGS` and `$HOME/.signet/decision.json`.
+Set `service.socket` to your socket path. The HTTP POST path
+`service.path` defaults to `/access/v1/evaluation`. Optional strings
+`person`, `instruction_source.kind` and `instruction_source.ref` default
+to `unknown`, `unknown` and an empty string respectively. Nonempty
+`SIGNET_DECISION_PERSON`, `SIGNET_DECISION_SOURCE_KIND` and
+`SIGNET_DECISION_SOURCE_REF` override them in that order.
+
+**Keep host timeout > wrapper deadline > service timeout.** Both example
+hosts use 12 seconds. The wrapper defaults to 8 seconds and accepts
+fractional seconds. The service gets one attempt with a positive integer
+`service.timeout_ms` (default 3000 milliseconds). Leave room for startup
+and cleanup. Codex can run the tool if its own timeout fires first.
+Codex skips hooks it has not been told to trust. If the wrapper itself
+is killed outright, the host decides what happens.
+
+On a block the wrapper exits 2 with empty stdout and one stderr line
+beginning with `signet-decide: block:`.
+
+| Code | Meaning |
+| --- | --- |
+| `decision-denied` | Service said no. Any reason is stripped of control characters and limited to 300 characters. |
+| `settings-unreadable` | Missing, unreadable or invalid settings |
+| `no-service-address` | No socket configured |
+| `input-unreadable` | Invalid PreToolUse object or input over 2 MiB |
+| `service-unreachable` | Socket connection failed |
+| `service-timeout` | Service deadline expired |
+| `service-bad-answer` | Invalid or incomplete HTTP or JSON answer, including bodies over 1 MiB |
+| `hook-missing` | Binary could not be started |
+| `hook-killed` | Binary terminated by a signal |
+| `hook-timeout` | Wrapper deadline expired. The wrapper kills the binary's process group. |
+| `hook-bad-output` | Nonzero exit or missing, malformed or oversized result |
+| `usage` | Invalid wrapper arguments |

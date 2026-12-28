@@ -1,0 +1,89 @@
+#!/usr/bin/perl
+use strict;
+use POSIX qw(setpgid _exit);
+use Time::HiRes qw(alarm clock_gettime CLOCK_MONOTONIC);
+my $start = clock_gettime(CLOCK_MONOTONIC);
+use Encode qw(decode FB_CROAK);
+
+sub block {
+    print STDERR "signet-decide: block: $_[0]\n";
+    exit 2;
+}
+
+my %args;
+while (@ARGV) {
+    my $key = shift;
+    block('usage') unless $key =~ /\A--(?:host|settings|deadline)\z/
+        && !exists $args{$key} && @ARGV && length($ARGV[0]) && $ARGV[0] !~ /^--/;
+    $args{$key} = shift;
+}
+my $host = $args{'--host'} // '';
+my $deadline = $args{'--deadline'} // 8;
+block('usage') unless $host =~ /\A(?:claude|codex)\z/
+    && $deadline =~ /\A(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\z/ && $deadline > 0;
+my $binary = $ENV{SIGNET_EVAL_BINARY} // 'signet-eval';
+my @command = ($binary, 'decide', '--host', $host);
+push @command, "--settings=$args{'--settings'}" if exists $args{'--settings'};
+
+# A pipe keeps all untrusted output in memory. Keep the leader unreaped until
+# EOF so a descendant holding stdout open cannot escape the group deadline.
+pipe(my $reader, my $writer) or block('hook-missing');
+my $pid = fork();
+block('hook-missing') unless defined $pid;
+if (!$pid) {
+    close $reader;
+    open STDERR, '>', '/dev/null' or _exit(126);
+    open STDOUT, '>&', $writer or _exit(126);
+    close $writer;
+    defined setpgid(0, 0) or _exit(126);
+    exec { $binary } @command;
+    syswrite STDOUT, "exec-failed\n";
+    _exit(127);
+}
+close $writer;
+# Also try in the parent to cover the interval before the child runs.
+setpgid($pid, $pid);
+sub stop_group {
+    kill 9, -$pid;
+    kill 9, $pid;
+    waitpid($pid, 0);
+    block($_[0]);
+}
+$SIG{ALRM} = sub { stop_group('hook-timeout') };
+my $remaining = $deadline - (clock_gettime(CLOCK_MONOTONIC) - $start);
+stop_group('hook-timeout') if $remaining < 0.000001;
+alarm($remaining);
+my $output = '';
+while (1) {
+    my $left = 1048576 - length($output);
+    my $count = sysread($reader, my $chunk, $left < 16384 ? $left + 1 : 16384);
+    stop_group('hook-bad-output') unless defined $count;
+    last unless $count;
+    stop_group('hook-bad-output') if length($output) + $count > 1048576;
+    $output .= $chunk;
+}
+my $done = waitpid($pid, 0);
+my $status = $?;
+alarm(0);
+block('hook-timeout') if clock_gettime(CLOCK_MONOTONIC) - $start >= $deadline;
+block('hook-bad-output') unless $done == $pid;
+block('hook-killed') if $status & 127;
+block('hook-missing') if $status == (127 << 8) && $output eq "exec-failed\n";
+block('hook-bad-output') if $status;
+exit 0 if $output eq "yes\n";
+if ($host eq 'claude' && $output eq "yes-allow\n") {
+    print qq({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}\n);
+    exit 0;
+}
+if ($output =~ /\A(settings-unreadable|no-service-address|input-unreadable|service-unreachable|service-timeout|service-bad-answer)\n\z/) {
+    block($1);
+}
+if ($output =~ /\Adecision-denied:([^\n]*)\n\z/) {
+    my $detail = $1;
+    my $copy = $detail;
+    my $text = eval { decode('UTF-8', $copy, FB_CROAK) };
+    block('hook-bad-output') unless defined $text && length($text) <= 300
+        && $text !~ /[\p{Cc}\x{2028}\x{2029}]/;
+    block(length($detail) ? "decision-denied: $detail" : 'decision-denied');
+}
+block('hook-bad-output');
