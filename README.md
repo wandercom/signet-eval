@@ -447,7 +447,7 @@ signet-eval ships with locked rules that prevent an AI agent from disabling its 
 
 1. **protect_signet_dir** — Denies any Write, Edit, or Bash command touching `.signet/` (policy files, vault, HMAC)
 2. **protect_signet_binary** — Denies tampering with the `signet-eval` binary itself
-3. **protect_hook_config** — Requires user confirmation before modifying `settings.json` (where the hook is configured). A known native file edit (`Write`, `Edit`, `MultiEdit`, `NotebookEdit` with only their documented fields) is judged by its target path, not by the text it stores; every other call, including patches, commands and MCP tools, is still judged on all of its parameters
+3. **protect_hook_config** — Requires user confirmation before modifying `settings.json` (where the hook is configured). A known native file edit (`Write`, `Edit`, `MultiEdit`, `NotebookEdit` with only their documented fields) is judged by its target path, not by the text it stores. A known helper launch (Claude Code's `Agent`, or its older name `Task`, with only the documented string fields `prompt`, `description`, `subagent_type` and `model`) is not judged on its instruction text: the launch itself runs nothing and writes nothing, and each call the helper then makes is checked separately. Every other call, including patches, commands, MCP tools and a helper launch carrying any other field, is still judged on all of its parameters
 4. **protect_signet_process** — Denies kill/pkill/killall commands targeting signet processes
 
 5. **protect_preflight_storage** — Denies agent-side mutation of preflight records

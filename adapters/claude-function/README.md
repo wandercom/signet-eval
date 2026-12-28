@@ -171,7 +171,10 @@ own data sinks and must not register a duplicate host redactor.
 Explicit native `Read`, `Grep` and `Glob` can inspect hook settings. `Write`,
 `Edit` and `Bash` still require the settings-change check. A shell command merely
 mentioning `settings.json` can still ask: this adapter does not attempt to prove
-arbitrary shell text read-only. Other binary/directory self-protection is unchanged.
+arbitrary shell text read-only. An `Agent` call (or its older name `Task`) that
+carries only its documented fields is not held for instructions that mention a
+settings file; the helper's own calls are checked as usual. Other
+binary/directory self-protection is unchanged.
 
 ## Executable self-protection
 
