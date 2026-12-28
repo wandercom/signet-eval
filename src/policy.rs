@@ -1869,24 +1869,13 @@ fn file_edit_spares_hook_config(call: &ToolCall) -> bool {
         && !path.contains("settings.local.json")
 }
 
-/// Checks that a helper-launch field holds its documented plain type.
-type PlainType = fn(&serde_json::Value) -> bool;
+/// Tools that only start a helper and hand it written instructions, by exact name.
+/// `Task` is the older name of Claude Code's `Agent`. Nothing else is spared.
+const KNOWN_HELPER_LAUNCHES: &[&str] = &["Agent", "Task"];
 
 /// Input fields the Claude Code hooks reference documents for `Agent` (PreToolUse),
 /// each a plain string. None of them names a command, a file or a target.
-const HELPER_LAUNCH_FIELDS: &[(&str, PlainType)] = &[
-    ("prompt", serde_json::Value::is_string),
-    ("description", serde_json::Value::is_string),
-    ("subagent_type", serde_json::Value::is_string),
-    ("model", serde_json::Value::is_string),
-];
-
-/// Tools that only start a helper and hand it written instructions, by exact name.
-/// `Task` is the older name of Claude Code's `Agent`. Nothing else is spared.
-const KNOWN_HELPER_LAUNCHES: &[(&str, &[(&str, PlainType)])] = &[
-    ("Agent", HELPER_LAUNCH_FIELDS),
-    ("Task", HELPER_LAUNCH_FIELDS),
-];
+const HELPER_LAUNCH_FIELDS: &[&str] = &["prompt", "description", "subagent_type", "model"];
 
 /// A known helper launch carrying only its documented fields runs nothing and writes
 /// nothing itself: its text is instructions, not an action, so naming a settings file
@@ -1895,20 +1884,15 @@ const KNOWN_HELPER_LAUNCHES: &[(&str, &[(&str, PlainType)])] = &[
 /// unknown tool or field, a value that is not its documented plain type (a nested
 /// tool input, for instance), or parameters that are not an object.
 fn helper_launch_spares_hook_config(call: &ToolCall) -> bool {
-    let Some((_, fields)) = KNOWN_HELPER_LAUNCHES
-        .iter()
-        .find(|(tool, _)| *tool == call.tool_name)
-    else {
+    if !KNOWN_HELPER_LAUNCHES.contains(&call.tool_name.as_str()) {
         return false;
-    };
+    }
     let Some(input) = call.parameters.as_object() else {
         return false;
     };
-    input.iter().all(|(key, value)| {
-        fields
-            .iter()
-            .any(|(field, is_plain)| key == field && is_plain(value))
-    })
+    input
+        .iter()
+        .all(|(key, value)| HELPER_LAUNCH_FIELDS.contains(&key.as_str()) && value.is_string())
 }
 
 /// Fields that run a command or name a file, across hook adapters.
