@@ -23,7 +23,7 @@ use std::path::PathBuf;
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Option<Command>,
+    command: Option<Mode>,
 
     /// Path to system policy file
     #[arg(long, default_value = "~/.signet/policy.yaml")]
@@ -39,7 +39,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
-enum Command {
+enum Mode {
     /// Ask the decision service (internal wrapper protocol)
     Decide {
         #[arg(long, value_parser = ["claude", "codex"])]
@@ -47,6 +47,12 @@ enum Command {
         #[arg(long)]
         settings: Option<PathBuf>,
     },
+    #[command(flatten)]
+    Existing(Command),
+}
+
+#[derive(Subcommand)]
+enum Command {
     /// Versioned function-hook capability and delegated-intent protocol (JSON stdin/stdout)
     Integration {
         #[command(subcommand)]
@@ -185,9 +191,11 @@ fn secret_mask_status() -> String {
 
 fn run() -> i32 {
     let cli = Cli::parse();
-    if let Some(Command::Decide { host, settings }) = cli.command {
-        return decision::run(host, settings);
-    }
+    let command = match cli.command {
+        Some(Mode::Decide { host, settings }) => return decision::run(host, settings),
+        Some(Mode::Existing(command)) => Some(command),
+        None => None,
+    };
     let policy_path = expand_home(&cli.policy_path);
     let rules_path = expand_home(&cli.rules_path);
     let adapter = match hook::HookAdapter::parse(&cli.adapter) {
@@ -198,8 +206,7 @@ fn run() -> i32 {
         }
     };
 
-    match cli.command {
-        Some(Command::Decide { .. }) => unreachable!(),
+    match command {
         Some(Command::Integration { action }) => {
             integration::run(action, &policy_path, &rules_path)
         }
