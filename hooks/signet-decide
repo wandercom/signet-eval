@@ -1,8 +1,7 @@
 #!/usr/bin/perl
 use strict;
-use POSIX qw(setpgid _exit);
-use Time::HiRes qw(alarm clock_gettime CLOCK_MONOTONIC);
-my $start = clock_gettime(CLOCK_MONOTONIC);
+use POSIX qw(setpgid _exit WNOHANG);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 use Encode qw(decode FB_CROAK);
 
 sub block {
@@ -10,6 +9,7 @@ sub block {
     exit 2;
 }
 
+my $start = clock_gettime(CLOCK_MONOTONIC);
 my %args;
 while (@ARGV) {
     my $key = shift;
@@ -20,7 +20,8 @@ while (@ARGV) {
 my $host = $args{'--host'} // '';
 my $deadline = $args{'--deadline'} // 8;
 block('usage') unless $host =~ /\A(?:claude|codex)\z/
-    && $deadline =~ /\A(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\z/ && $deadline > 0;
+    && $deadline =~ /\A(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\z/
+    && $deadline > 0 && $deadline <= 86400;
 my $binary = $ENV{SIGNET_EVAL_BINARY} // 'signet-eval';
 my @command = ($binary, 'decide', '--host', $host);
 push @command, "--settings=$args{'--settings'}" if exists $args{'--settings'};
@@ -49,12 +50,20 @@ sub stop_group {
     waitpid($pid, 0);
     block($_[0]);
 }
-$SIG{ALRM} = sub { stop_group('hook-timeout') };
-my $remaining = $deadline - (clock_gettime(CLOCK_MONOTONIC) - $start);
-stop_group('hook-timeout') if $remaining < 0.000001;
-alarm($remaining);
+# All timeout decisions are synchronous and precede reaping the leader.
+# No signal handler can race PID reuse after waitpid.
+sub remaining {
+    my $seconds = $deadline - (clock_gettime(CLOCK_MONOTONIC) - $start);
+    stop_group('hook-timeout') if $seconds <= 0;
+    return $seconds;
+}
 my $output = '';
 while (1) {
+    my $readable = '';
+    vec($readable, fileno($reader), 1) = 1;
+    my $ready = select($readable, undef, undef, remaining());
+    stop_group('hook-bad-output') unless defined $ready && $ready >= 0;
+    next unless $ready;
     my $left = 1048576 - length($output);
     my $count = sysread($reader, my $chunk, $left < 16384 ? $left + 1 : 16384);
     stop_group('hook-bad-output') unless defined $count;
@@ -62,11 +71,18 @@ while (1) {
     stop_group('hook-bad-output') if length($output) + $count > 1048576;
     $output .= $chunk;
 }
-my $done = waitpid($pid, 0);
-my $status = $?;
-alarm(0);
+# EOF can arrive long before exit. Poll only during this interval.
+my $status;
+while (1) {
+    remaining();
+    my $done = waitpid($pid, WNOHANG);
+    $status = $?;
+    last if $done == $pid;
+    block('hook-bad-output') if $done < 0;
+    my $left = remaining();
+    sleep($left < 0.005 ? $left : 0.005);
+}
 block('hook-timeout') if clock_gettime(CLOCK_MONOTONIC) - $start >= $deadline;
-block('hook-bad-output') unless $done == $pid;
 block('hook-killed') if $status & 127;
 block('hook-missing') if $status == (127 << 8) && $output eq "exec-failed\n";
 block('hook-bad-output') if $status;

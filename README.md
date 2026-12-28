@@ -677,7 +677,7 @@ allow by default. Set `claude.on_yes` to `prompt` to keep Claude Code's own
 permission flow after a yes.
 
 Put the executable wrapper and binary on PATH, or use an absolute wrapper
-path and set `SIGNET_EVAL_BINARY` to the binary path. The wrapper uses system
+path and set `SIGNET_EVAL_BINARY` to the binary path. The wrapper requires system
 Perl. Adapt the [Claude Code](hooks/decision-claude-hooks.json) or
 [Codex](hooks/decision-codex-hooks.json) registration and the
 [example settings](examples/decision.json). Nothing installs itself.
@@ -697,7 +697,8 @@ to `unknown`, `unknown` and an empty string respectively. Nonempty
 
 **Keep host timeout > wrapper deadline > service timeout.** Both example
 hosts use 12 seconds. The wrapper defaults to 8 seconds and accepts
-fractional seconds. The service gets one attempt with a positive integer
+positive fractional or whole seconds up to 86400 (one day).
+The service gets one attempt with a positive integer
 `service.timeout_ms` (default 3000 milliseconds). Leave room for startup
 and cleanup. Codex can run the tool if its own timeout fires first.
 Codex skips hooks it has not been told to trust. If the wrapper itself
