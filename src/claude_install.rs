@@ -10,7 +10,7 @@ use std::{
 const NAME: &str = "signet-eval-functions";
 /// Exact Claude Code builds supported by the embedded adapter. The function-hook
 /// API is early access: support for these builds does not imply a version range.
-const QUALIFIED_CLAUDE_VERSIONS: &[&str] = &["2.1.274", "2.1.280"];
+const QUALIFIED_CLAUDE_VERSIONS: &[&str] = &["2.1.274", "2.1.280", "2.1.352"];
 const ASSETS: [(&str, &str); 3] = [
     (
         ".claude-plugin/plugin.json",

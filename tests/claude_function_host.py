@@ -1,4 +1,4 @@
-"""Offline Claude 2.1.274 host acceptance probe; synthetic provider, isolated state.
+"""Offline exact Claude host acceptance probe; synthetic provider, isolated state.
 
 Run after cargo build. Does not enable plugins in the user's configuration.
 Artifacts are retained in a newly allocated temporary directory for inspection.
@@ -135,7 +135,7 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 env = {key: os.environ[key] for key in ("PATH", "USER", "SHELL", "TMPDIR") if key in os.environ}
 env.update({"HOME": str(root / "home"), "SIGNET_DIR": str(root / "home/.signet"),
             "PATH": str(binary.parent) + os.pathsep + env.get("PATH", ""),
-            "CLAUDE_CONFIG_DIR": str(root / "claude"), "CLAUDE_CODE_ENABLE_FUNCTION_HOOKS": "1",
+            "CLAUDE_CONFIG_DIR": str(root / "claude"), "CLAUDE_CODE_TMPDIR": str(root), "CLAUDE_CODE_ENABLE_FUNCTION_HOOKS": "1",
             "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "ANTHROPIC_API_KEY": "synthetic-local-only", "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}",
             "SIGNET_PROBE_OUTPUT": canary})

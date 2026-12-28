@@ -6,13 +6,20 @@ OpenCode remain separate: they do not import this adapter, poll it, or require
 Claude's function API. Removing this directory removes the modern adapter.
 
 The adapter targets the early-access API emitted by Claude Code **2.1.274** and
-**2.1.280** with `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1`. The installer accepts those
-exact builds, not a version range. The 3.13.0 recovery adapter passed real-host
-fixtures on both builds with isolated configuration and a synthetic provider:
+**2.1.280** with `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1`; it also supports
+**2.1.352**, where the host enables mods by default. The installer accepts
+only these three exact builds, not a version range. The 3.13.0 recovery adapter passed real-host
+fixtures on the historical exact 2.1.274 and 2.1.280 builds with isolated configuration and a synthetic provider:
 installed-plugin behavior, confirmed disablement, disable-during-call, policy
 refusal detail, and shell error detail with exactly one observable execution.
-The callback contract also passes 56 recovery and 8 host-error checks. These
-probes do not qualify a production model provider. The adapter/binary pairing
+The callback contract also passes 56 recovery and 8 host-error checks. A
+2026-12-23 real-host qualification on exact 2.1.352 used an isolated
+synthetic loopback provider: successful/denied/failed Bash, model-specific
+denial, disabled-policy redaction, and six native Kindex task routing cases.
+The fixture sets the documented `CLAUDE_CODE_TMPDIR` to its private root
+to keep native temporary files isolated. The synthetic account has no
+managed Team/Enterprise settings; these results do not qualify managed
+plugin entitlement, a production model provider, or automatic approval. The adapter/binary pairing
 revision is `claude-functions-2.1.280-v1`;
 install the rebuilt binary and its embedded adapter together.
 The flag also works through `settings.json`'s `env` object in an isolated
