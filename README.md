@@ -665,7 +665,7 @@ Without OS controls, signet-eval is a speed bump, not a wall. With them, it's th
 
 MIT
 
-## Decision-service hook
+## Decision-service hook for macOS and Linux
 
 For centralized authorization, register [signet-decide](hooks/signet-decide)
 for every PreToolUse event. The wrapper runs the separate `signet-eval decide`

@@ -1,5 +1,6 @@
 #!/usr/bin/perl
 use strict;
+use Errno qw(EINTR);
 use POSIX qw(setpgid _exit WNOHANG);
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 use Encode qw(decode FB_CROAK);
@@ -62,10 +63,14 @@ while (1) {
     my $readable = '';
     vec($readable, fileno($reader), 1) = 1;
     my $ready = select($readable, undef, undef, remaining());
-    stop_group('hook-bad-output') unless defined $ready && $ready >= 0;
+    if (!defined $ready || $ready < 0) {
+        next if $! == EINTR;
+        stop_group('hook-bad-output');
+    }
     next unless $ready;
     my $left = 1048576 - length($output);
     my $count = sysread($reader, my $chunk, $left < 16384 ? $left + 1 : 16384);
+    next if !defined $count && $! == EINTR;
     stop_group('hook-bad-output') unless defined $count;
     last unless $count;
     stop_group('hook-bad-output') if length($output) + $count > 1048576;

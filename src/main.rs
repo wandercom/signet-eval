@@ -1,4 +1,5 @@
 mod claude_install;
+#[cfg(unix)]
 mod decision;
 mod hook;
 mod integration;
@@ -192,6 +193,9 @@ fn secret_mask_status() -> String {
 fn run() -> i32 {
     let cli = Cli::parse();
     let command = match cli.command {
+        #[cfg(not(unix))]
+        Some(Mode::Decide { .. }) => return 1,
+        #[cfg(unix)]
         Some(Mode::Decide { host, settings }) => return decision::run(host, settings),
         Some(Mode::Existing(command)) => Some(command),
         None => None,
