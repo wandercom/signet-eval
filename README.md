@@ -672,7 +672,8 @@ completion, it blocks every tool call that lacks an explicit yes from the
 decision service. It cannot enforce a denial when the host skips the hook,
 times it out, or loses it before a decision arrives; in those cases the host
 decides, and the tool may run. Protected actions need a separate control that
-denies by default. This hook does not provide one.
+denies by default. This hook does not provide one. For Claude Code,
+[`signet-eval launch`](#start-claude-code-behind-the-decision-service) does.
 
 To ask a decision service about tool calls, register
 [signet-decide](hooks/signet-decide) for every PreToolUse event. The wrapper
@@ -742,3 +743,64 @@ beginning with `signet-decide: block:`.
 | `hook-timeout` | Wrapper deadline expired. The wrapper kills the binary's process group. |
 | `hook-bad-output` | Nonzero exit or missing, malformed or oversized result |
 | `usage` | Invalid wrapper arguments |
+
+## Start Claude Code behind the decision service
+
+The hook above can't stop a call when Claude Code skips it, and a switch such as
+`--bare` or `--safe-mode`, a second `--settings`, or a line in a settings file is
+enough for that. `signet-eval launch` starts Claude Code so that skipping the
+guard leaves it with nothing to work with:
+
+```text
+cd PROJECT
+signet-eval launch --config LAUNCH.json -- [arguments for Claude Code]
+```
+
+- **Start check.** It doesn't start when the wrapper, the binary, the decision
+  settings or the service is missing. Then Claude Code itself has to run the
+  guard, through its own hooks, before anything can reach the model. A switch or
+  a setting that drops the hooks leaves it with no model, whether or not the
+  switch is known here. The check asks the service nothing, so no owner gets a
+  question.
+- **Wall.** Claude Code and everything it starts have no network. One proxy, in
+  the launcher, reaches the hosts you name. They can write to the project, the
+  state folder and what you name, and can't read your home folder. They see the
+  service's socket and no other, so no login, keychain, Docker or SSH agent.
+- **Publishing** has to go through something outside the wall that asks the
+  service itself. Name its socket in `sockets`.
+
+Linux needs [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) and
+unprivileged user namespaces. macOS uses the system's `sandbox-exec`. Adapt the
+[example](examples/launch.json):
+
+| Key | Meaning |
+|---|---|
+| `program` | Claude Code's own program file |
+| `wrapper`, `decision_settings` | The guard, as in the section above |
+| `state` | A folder for Claude Code's settings and sessions, used in place of `~/.claude` |
+| `hosts` | `HOST` or `HOST:PORT`, exact names only. Whatever can be sent there can leave |
+| `sockets` | Unix sockets it may use besides the service's |
+| `read`, `write` | More files and folders. System programs are readable already |
+| `env` | Names of variables to pass on. All others are dropped |
+
+Paths are absolute. It refuses a setup where the agent could write to the guard,
+its settings or the launch file, or to your whole home folder. The exit status is
+Claude Code's own, 2 when it was not started, and 3 when the guard never reported
+in. `SIGNET_DECISION_PERSON` and the two `SIGNET_DECISION_SOURCE_` variables are
+taken from the shell you launch from, and nothing inside can change them.
+
+What it doesn't cover:
+
+- Claude Code started in any other way. Nothing stops a person from running
+  `claude` directly.
+- What is sent to a host you named. The model's own host sees what the model
+  sees, and a program behind the wall can write to it too.
+- Files left in the project. A changed build script or Git hook runs with your
+  access when you run it outside.
+- On macOS, a second Claude Code started from inside may run without the guard,
+  because its policy place can't be filled for one process. The wall still holds
+  for it, and an administrator can install the policy for the whole machine. On
+  Linux it is guarded as well.
+- An organization's served settings can take the place of the Linux policy. The
+  guard is then given as on macOS. This was not tested with a real organization.
+- Codex, which has the hook but not this launcher.

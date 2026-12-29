@@ -3,6 +3,8 @@ mod claude_install;
 mod decision;
 mod hook;
 mod integration;
+#[cfg(unix)]
+mod launch;
 mod policy;
 mod redaction;
 mod secret_mask;
@@ -47,6 +49,30 @@ enum Mode {
         host: String,
         #[arg(long)]
         settings: Option<PathBuf>,
+    },
+    /// Start Claude Code inside a wall that stays shut until its guard works
+    Launch {
+        #[arg(long)]
+        config: PathBuf,
+        /// Arguments for Claude Code, after `--`
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Start check, run as a hook of the started host (internal)
+    #[command(hide = true)]
+    LaunchReady {
+        #[arg(long)]
+        settings: PathBuf,
+        #[arg(long)]
+        guard: String,
+    },
+    /// Inner side of the Linux wall (internal)
+    #[command(hide = true)]
+    LaunchInside {
+        #[arg(long)]
+        gate: PathBuf,
+        #[arg(last = true)]
+        command: Vec<String>,
     },
     #[command(flatten)]
     Existing(Command),
@@ -194,9 +220,20 @@ fn run() -> i32 {
     let cli = Cli::parse();
     let command = match cli.command {
         #[cfg(not(unix))]
-        Some(Mode::Decide { .. }) => return 1,
+        Some(
+            Mode::Decide { .. }
+            | Mode::Launch { .. }
+            | Mode::LaunchReady { .. }
+            | Mode::LaunchInside { .. },
+        ) => return 1,
         #[cfg(unix)]
         Some(Mode::Decide { host, settings }) => return decision::run(host, settings),
+        #[cfg(unix)]
+        Some(Mode::Launch { config, args }) => return launch::run(&config, &args),
+        #[cfg(unix)]
+        Some(Mode::LaunchReady { settings, guard }) => return launch::ready(&settings, &guard),
+        #[cfg(unix)]
+        Some(Mode::LaunchInside { gate, command }) => return launch::inside(&gate, &command),
         Some(Mode::Existing(command)) => Some(command),
         None => None,
     };
