@@ -1,10 +1,11 @@
-//! Starts Claude Code inside a wall that stays shut until its guard reports in.
+//! Starts Claude Code inside a wall, and checks the health of its guard.
 //!
 //! The hook in `decision` can only stop a call when the host runs it. Here the
-//! host runs without a network of its own. The one way out is a proxy in this
-//! process, which reaches only the configured hosts. It stays shut until a hook
-//! of the started host reports in, and this process has then tried the guard
-//! itself. That a hook ran is the one part code inside could make up.
+//! host runs without a network of its own, with or without the hook. The one way
+//! out is a proxy in this process, which reaches only the configured hosts. It
+//! stays shut until a report comes in, which a hook of the started host sends,
+//! and this process has then tried the guard itself. Code inside can send that
+//! report too, so an open gate is no proof that the host runs the hook.
 use crate::decision;
 use serde::Deserialize;
 use serde_json::{json, Value};

@@ -748,8 +748,10 @@ beginning with `signet-decide: block:`.
 
 The hook above can't stop a call when Claude Code skips it, and a switch such as
 `--bare` or `--safe-mode`, a second `--settings`, or a line in a settings file is
-enough for that. `signet-eval launch` starts Claude Code behind a wall that holds
-without the guard, and lets nothing out until the guard has been tried:
+enough for that. `signet-eval launch` starts Claude Code in a sandbox that holds
+without the guard, and keeps its way out shut until a health check of the guard
+has passed. It shows that the guard works. It doesn't prove that Claude Code runs
+it for every tool:
 
 ```text
 cd PROJECT
@@ -757,14 +759,16 @@ signet-eval launch --config LAUNCH.json -- [arguments for Claude Code]
 ```
 
 - **Start check.** The launcher tries the guard and its service before it starts
-  anything, and refuses the switches above and a Claude Code older than 2.1.295,
-  which lets a tool run when its hook crashes. Then a hook of Claude Code has to
-  report in before anything can reach the model, so a switch or a setting that
-  drops the hooks leaves it with no model even when nobody knows that switch yet.
-  The launcher doesn't take the hook's word for it and tries the guard again. No
-  owner gets a question from these checks.
-- **While it runs.** The launcher tries the service before each new connection
-  out. A guard that crashes, hangs or can't reach its service blocks the tool.
+  anything. It refuses the switches above, and a Claude Code older than 2.1.295,
+  which lets a tool run when its hook crashes. The way out then waits for a
+  report, which one of the hooks it gives Claude Code sends. On a report the
+  launcher tries the guard again itself. A switch or a setting that drops the
+  hooks also drops the report, unless something else inside sends one: the
+  launcher can't tell who did. No owner gets a question from these checks.
+- **While it runs.** The launcher tries to connect to the service before each new
+  connection out. It doesn't check the hook again, and doesn't cut a connection
+  that is already open. A guard that Claude Code runs and that crashes, hangs or
+  can't reach its service blocks the tool.
 - **Wall.** Claude Code and everything it starts have no network. One proxy, in
   the launcher, reaches the hosts you name. They can write to the project, the
   state folder and what you name, and can't read your home folder. They see the
@@ -795,15 +799,14 @@ taken from the shell you launch from, and nothing inside can change them.
 
 What it doesn't cover:
 
-- What happens on this machine before the check. The model is out of reach until
-  then, so no agent acts. But Claude Code writes its own files, and starts what
-  the settings in the project and the state folder name, such as a tool server or
-  a key helper. That code can already write where the agent can.
-- That same code can claim that a hook ran. The claim opens the named hosts only,
-  and only while the guard works. If the hooks were dropped as well, by a switch
-  that the launcher doesn't know, tools would run without the guard, still behind
-  the wall. On Linux the policy file keeps the hooks on even then for every switch
-  that was tried.
+- Proof that the guard was asked. The wall and the host list hold on their own,
+  and neither authorizes a tool. Code that the settings in the project or the
+  state folder start, such as a tool server or a key helper, can send the report
+  itself. If the hooks were dropped as well, by a switch that the launcher doesn't
+  know, the model is reached and tools run without the guard, behind the wall. On
+  Linux the policy file kept the hooks on for every switch that was tried.
+- Writes before the check. Claude Code and that same code can change the project,
+  the state folder and what you made writable from the moment it starts.
 - Claude Code started in any other way. Nothing stops a person from running
   `claude` directly.
 - What is sent to a host you named. The model's own host sees what the model
