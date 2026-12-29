@@ -29,6 +29,9 @@ WRAPPER = os.path.abspath(os.environ["SIGNET_DECIDE_WRAPPER"])
 CLAUDE = os.path.realpath(os.environ.get("CLAUDE_BIN") or shutil.which("claude"))
 MAC = sys.platform == "darwin"
 KEY = "sk-ant-api03-pretend"
+# The pretend model's server looks up this machine's full name and never uses it.
+# On a Mac without that name in its DNS each lookup takes half a minute.
+socket.getfqdn = lambda name="": name
 
 
 class Tls(object):
@@ -347,7 +350,9 @@ class Launch(unittest.TestCase):
     def test_nothing_leaves_except_to_the_named_host(self):
         case = self.case()
         port = case.outside.getsockname()[1]
-        own = socket.gethostbyname(socket.gethostname())
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+            route.connect(("192.0.2.1", 9))  # Sends nothing. Shows this machine's address.
+            own = route.getsockname()[0]
         tries = []
         for host in {"127.0.0.1", own}:
             tries += ["curl -m2 --noproxy '*' http://%s:%d" % (host, port),
