@@ -48,7 +48,13 @@ setpgid($pid, $pid);
 sub stop_group {
     kill 9, -$pid;
     kill 9, $pid;
-    waitpid($pid, 0);
+    # A process stuck in kernel I/O may not exit immediately after SIGKILL.
+    my $until = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+    while (clock_gettime(CLOCK_MONOTONIC) < $until) {
+        my $done = waitpid($pid, WNOHANG);
+        last if $done == $pid || ($done < 0 && $! != EINTR);
+        sleep(0.005);
+    }
     block($_[0]);
 }
 # All timeout decisions are synchronous and precede reaping the leader.

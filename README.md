@@ -683,8 +683,19 @@ Perl. Adapt the [Claude Code](hooks/decision-claude-hooks.json) or
 [example settings](examples/decision.json). Nothing installs itself.
 
 ```text
-signet-decide --host claude|codex [--settings FILE] [--deadline SECONDS]
+signet-decide --host claude --deadline 8 || exit 2
+signet-decide --host codex --deadline 8 || exit 2
 ```
+
+Register the line for your host. Keep `|| exit 2` so the shell blocks even
+if it cannot start the wrapper. To specify a settings file, add
+`--settings FILE` before `||`. The file must be at most 1 MiB.
+
+Prevent the agent from modifying or replacing the wrapper, binary, settings
+file and service socket. The rule engine's locked self-protection rules do
+not apply in this mode. Enforce protection through file ownership and
+permissions on these paths and their parent directories, or through the
+decision service itself.
 
 Settings come from the first specified location among `--settings`,
 `SIGNET_DECISION_SETTINGS` and `$HOME/.signet/decision.json`.
