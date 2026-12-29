@@ -1,0 +1,16 @@
+name: mac diag
+on: {push: {branches: [claude/launch-wall-mac]}}
+permissions: {contents: read}
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with: {path: target, key: mac-target}
+      - run: cargo build --release --locked
+      - run: |
+          npm install --prefix "$RUNNER_TEMP/claude" @anthropic-ai/claude-code@2.1.358
+          bash diag.sh
+        env: {SIGNET_EVAL_BINARY: "${{ github.workspace }}/target/release/signet-eval", SIGNET_DECIDE_WRAPPER: "${{ github.workspace }}/hooks/signet-decide"}
