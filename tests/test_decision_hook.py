@@ -23,11 +23,15 @@ that blocks everything fails every test here.
 Authority: every test is normative (it protects a stated item).
 """
 
+import decimal
 import json
 import os
 import random
 import sys
 import unittest
+
+# Never leave bytecode (tests/__pycache__) in the tree the tests run from.
+sys.dont_write_bytecode = True
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -498,6 +502,52 @@ class TheRequest(HookCase):
                 want = expected_request("claude", "unknown", tool_name, tool_input)
                 self.assertTrue(same_json(got, want), "got %r\nwant %r" % (got, want))
 
+    # Contract additions: "resource.properties.input carries the same JSON
+    # value the host sent ...; an input the hook cannot forward without
+    # changing a value is input-unreadable, never forwarded altered."
+    # For a number that a common number type cannot hold exactly, exactly two
+    # outcomes are right: the same number reaches the service, or the call is
+    # input-unreadable.  The service would say yes.
+    # Falsifier: 1e400 forwarded as Infinity, null or a huge finite number; a
+    # 40-digit integer forwarded rounded; a long decimal forwarded shortened.
+    def test_a_number_is_forwarded_exactly_or_the_call_is_refused(self):
+        def refuse_constant(name):
+            raise ValueError("not a JSON number: " + name)
+
+        def number_sent(request):
+            body = json.loads(request.body.decode("utf-8"), parse_int=decimal.Decimal,
+                              parse_float=decimal.Decimal, parse_constant=refuse_constant)
+            return body["resource"]["properties"]["input"]["n"]
+
+        template = json.dumps(hook_input("Bash", {"command": "true", "n": "NUMBER-HERE"}))
+        hard = ("1234567890123456789012345678901234567890",
+                "-1234567890123456789012345678901234567890",
+                "1e400", "-1e400", "1e-400",
+                "0.1234567890123456789012345678901234567890")
+        plain = ("12345", "-17", "0.25", "0")
+        for host in ("claude", "codex"):
+            for literal in hard + plain:
+                with self.subTest(number=literal, host=host):
+                    stdin = template.replace('"NUMBER-HERE"', literal).encode("utf-8")
+                    self.assertEqual(json.loads(stdin.decode())["tool_input"]["command"], "true")
+                    result, service = self.ask(answer(YES), host=host, stdin=stdin)
+                    want = decimal.Decimal(literal)
+                    for request in service.requests:
+                        try:
+                            got = number_sent(request)
+                        except (ValueError, KeyError, TypeError) as exc:
+                            self.fail("the number was forwarded as something else (%s): %r"
+                                      % (exc, request.body[-200:]))
+                        self.assertIsInstance(got, decimal.Decimal, request.body[-200:])
+                        self.assertEqual(got, want, "forwarded as a different value")
+                    if literal in plain or result.exit == 0:
+                        # Control rows must go through; a hard row that is
+                        # allowed must have been asked about, exactly.
+                        self.assertAllowed(result, host)
+                        self.assertOneRequest(service)
+                    else:
+                        self.assertBlocked(result, "input-unreadable")
+
 
 # ==========================================================================
 # Settings
@@ -659,6 +709,30 @@ class Settings(HookCase):
         self.assertAllowed(result, "claude")
         self.assertOneRequest(service)
 
+    # Contract additions: "A settings file larger than 1 MiB is
+    # settings-unreadable."  The file is valid and names a service that says
+    # yes; the padding sits in a member the contract does not know.
+    # Falsifier: a size limit that is missing, or set so low that an
+    # ordinary large file is refused.
+    def test_settings_size_limit(self):
+        service = self.scratch.service(answer(YES))
+
+        def settings_of_size(size):
+            base = {"service": {"socket": service.path}, "notes": ""}
+            data = json.dumps(dict(base, notes="n" * (size - len(json.dumps(base))))).encode()
+            self.assertEqual(len(data), size)
+            return self.scratch.settings(data)
+
+        for host in ("claude", "codex"):
+            with self.subTest("just over 1 MiB", host=host):
+                result = self.invoke(host=host, settings=settings_of_size(MIB + 1))
+                self.assertBlocked(result, "settings-unreadable")
+        self.assertEqual(service.connections, 0, "an oversized settings file reached the service")
+        # Positive control: the same file two bytes shorter is read.
+        result = self.invoke(settings=settings_of_size(MIB - 1))
+        self.assertAllowed(result, "claude")
+        self.assertOneRequest(service)
+
     # Block codes: no-service-address.  "service.socket: required ... No default."
     def test_settings_without_a_socket_block(self):
         for content in ({}, {"service": {}},
@@ -717,6 +791,36 @@ class InputAndArguments(HookCase):
             result = self.invoke(host=host, settings=settings,
                                  stdin=json.dumps(good).encode() + b"\n")
             self.assertAllowed(result, host)
+
+    # Contract additions: "The hook input ... must ... be valid UTF-8 as a
+    # whole; otherwise input-unreadable."  The bad bytes sit in a member the
+    # request never uses, so a hook that only decodes what it needs would
+    # let the call through.  The service would say yes.
+    INVALID_UTF8 = (("a byte that is never valid", b"\xff"),
+                    ("a sequence cut short", b"\xc3"),
+                    ("an overlong form", b"\xc0\xaf"),
+                    ("an encoded surrogate", b"\xed\xa0\x80"))
+
+    def test_input_that_is_not_utf8_anywhere_blocks(self):
+        service = self.scratch.service(answer(YES))
+        settings = self.settings_for(service)
+        templates = (
+            ("transcript_path", json.dumps(hook_input(transcript_path="/scratch/t-MARK.jsonl"))),
+            ("a member the contract does not know", json.dumps(hook_input(notes="note MARK"))),
+        )
+        for member, template in templates:
+            self.assertEqual(template.count("MARK"), 1)
+            for name, bad in self.INVALID_UTF8:
+                with self.subTest(name, member=member):
+                    stdin = template.encode("utf-8").replace(b"MARK", bad)
+                    self.assertRaises(UnicodeDecodeError, stdin.decode, "utf-8")
+                    result = self.invoke(settings=settings, stdin=stdin)
+                    self.assertBlocked(result, "input-unreadable")
+            # Positive control: valid non-ASCII UTF-8 in the same place.
+            with self.subTest("control", member=member):
+                stdin = template.encode("utf-8").replace(b"MARK", "\u00e9\u2603".encode("utf-8"))
+                result = self.invoke(settings=settings, stdin=stdin)
+                self.assertAllowed(result, "claude")
 
     # "or it is larger than 2 MiB".  Derived edge: exactly 2 MiB is not larger
     # and is asked about, whole; one byte more is refused.
@@ -835,10 +939,32 @@ class ServiceFailures(HookCase):
                     self.assertOneRequest(service)
             self.yes_control(host)
 
+    # Contract additions: "the answer body must ... be valid UTF-8 as a
+    # whole; otherwise ... service-bad-answer."  The answer says yes and the
+    # bad bytes sit in a member that is otherwise ignored.
+    # Falsifier: a hook that reads `decision` out of bytes it cannot decode.
+    def test_answer_that_is_not_utf8_anywhere_blocks(self):
+        template = json.dumps({"decision": True, "note": "MARK"}).encode("utf-8")
+        for name, bad in InputAndArguments.INVALID_UTF8:
+            with self.subTest(name):
+                body = template.replace(b"MARK", bad)
+                self.assertRaises(UnicodeDecodeError, body.decode, "utf-8")
+                result, service = self.ask(answer(body))
+                self.assertBlocked(result, "service-bad-answer")
+                self.assertOneRequest(service)
+        # Positive control: valid non-ASCII UTF-8 in the same member.
+        result, service = self.ask(answer(template.replace(b"MARK", "\u00e9\u2603".encode("utf-8"))))
+        self.assertAllowed(result, "claude")
+        self.assertOneRequest(service)
+
     # Contract as amended (Validator review 4): the body may be framed by
     # Content-Length, by `Transfer-Encoding: chunked`, or by the connection
     # closing, and a well-formed yes in each is a yes.  Framing that cannot be
     # fully parsed is service-bad-answer even when the bytes contain a yes.
+    # Contract additions: a valid chunk extension after a chunk size (;name or
+    # ;name=value) is accepted and ignored; Transfer-Encoding on an HTTP/1.0
+    # answer is service-bad-answer (its control is the same bytes as HTTP/1.1,
+    # the "chunked" row).
     # Falsifier: a hook that finds a yes by looking for it in the bytes, or
     # that refuses a service which frames its answer another valid way.
     def test_answer_framing(self):
@@ -857,6 +983,13 @@ class ServiceFailures(HookCase):
             ("chunked with a trailer",
              status + kind + chunked + close + b"\r\n" + chunks + b"0\r\nX-Checked: yes\r\n\r\n"),
             ("ended by the connection closing", status + kind + close + b"\r\n" + yes),
+            ("chunked with a chunk extension, ;name",
+             status + kind + chunked + close + b"\r\n"
+             + b"%x;checked\r\n" % len(yes) + yes + b"\r\n0\r\n\r\n"),
+            ("chunked with a chunk extension, ;name=value",
+             status + kind + chunked + close + b"\r\n"
+             + b"%x;part=1\r\n" % len(first) + first + b"\r\n"
+             + b"%x;part=2\r\n" % len(second) + second + b"\r\n0;last=yes\r\n\r\n"),
         )
         bad = (
             ("status line without a numeric status", b"HTTP/1.1 OK 200\r\n" + kind + length + close + b"\r\n" + yes),
@@ -877,6 +1010,8 @@ class ServiceFailures(HookCase):
             ("chunk not followed by its line end",
              status + kind + chunked + close + b"\r\n"
              + b"%x\r\n" % len(yes) + yes + b"XX0\r\n\r\n"),
+            ("Transfer-Encoding: chunked on an HTTP/1.0 answer",
+             b"HTTP/1.0 200 OK\r\n" + kind + chunked + close + b"\r\n" + chunks + b"0\r\n\r\n"),
             ("trailer line without a colon",
              status + kind + chunked + close + b"\r\n" + chunks + b"0\r\nnot a trailer\r\n\r\n"),
         )

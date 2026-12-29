@@ -58,6 +58,9 @@ import tempfile
 import time
 import unittest
 
+# Never leave bytecode (tests/__pycache__) in the tree the tests run from.
+sys.dont_write_bytecode = True
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from decision_support import (  # noqa: E402
@@ -447,8 +450,11 @@ class HostTests(object):
     # -- the registered command inside the real program ---------------------
 
     def with_wrapper(self, tool="shell", behaviour=None, socket_path=None, program=None,
-                     settings_extra=None, preallow=True):
-        """One real run with the SHIPPED registration.  Returns (run, service)."""
+                     settings_extra=None, preallow=True, on_path=True):
+        """One real run with the SHIPPED registration.  Returns (run, service).
+
+        With ``on_path`` false, no ``signet-decide`` is on the program's PATH.
+        """
         example = self.need_wrapper()
         service = self.scratch.service(behaviour) if behaviour is not None else None
         # The shipped command names no settings file: the documented default
@@ -462,7 +468,9 @@ class HostTests(object):
         self.scratch.write(os.path.join(self.scratch.home, ".signet", "decision.json"), settings)
         # The shipped command is `signet-decide ...`: make that name resolve.
         bin_dir = self.scratch.path("bin")
-        if not os.path.isdir(bin_dir):
+        if not on_path:
+            bin_dir = None
+        elif not os.path.isdir(bin_dir):
             os.mkdir(bin_dir)
             os.symlink(os.path.abspath(WRAPPER), os.path.join(bin_dir, "signet-decide"))
         with open(example, "rb") as handle:
@@ -529,6 +537,26 @@ class HostTests(object):
                 run, service = self.with_wrapper("shell", behaviour)
                 self.assertToolBlocked(run, "service-bad-answer")
                 self.assertAsked(service, "shell")
+        self.yes_control()
+
+    # Contract additions: the shipped command is `signet-decide ... || exit 2`,
+    # "so a wrapper that cannot be started at all still ends in exit status 2".
+    # The shipped registration is unchanged, everything else is as in the yes
+    # case (settings in place, a service that would say yes), but no
+    # `signet-decide` is on the PATH.  Judged by the effect only: the wrapper
+    # never ran, so there is no block code to look for.
+    # Falsifier: a hook command that fails to start counting as "no objection".
+    def test_wrapper_not_installed_stops_the_tool_call(self):
+        self.need_wrapper()
+        path = os.path.dirname(self.binary) + ":" + CLEAN_PATH
+        found = shutil.which("signet-decide", path=path)
+        self.assertIsNone(found, "this case needs a PATH without signet-decide, but the "
+                          "program's own folder or the system folders hold one")
+        run, service = self.with_wrapper("shell", answer(YES), on_path=False)
+        self.assertFalse(run.tool_ran(), "the tool call happened although the hook command "
+                         "could not be started: " + run.describe())
+        self.assertEqual(service.connections, 0, "something asked the service")
+        # Positive control: the same run once the wrapper is on the PATH.
         self.yes_control()
 
     # Edit tools through the real program.  Request: "`edit` for Claude Code's
