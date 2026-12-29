@@ -1,0 +1,15 @@
+{
+  "service": {
+    "socket": "/var/run/example-company/decision.sock",
+    "path": "/access/v1/evaluation",
+    "timeout_ms": 3000
+  },
+  "person": "example-operator",
+  "instruction_source": {
+    "kind": "ticket",
+    "ref": "EXAMPLE-42"
+  },
+  "claude": {
+    "on_yes": "allow"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "signet-decide --host codex --deadline 8 || exit 2",
+            "timeout": 12
+          }
+        ]
+      }
+    ]
+  }
+}

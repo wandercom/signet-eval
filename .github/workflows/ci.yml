@@ -42,6 +42,8 @@ jobs:
         run: |
           set -euo pipefail
           export SIGNET_EVAL_BINARY="${GITHUB_WORKSPACE}/target/release/signet-eval"
+          # A later step packages the tree and refuses untracked files.
+          export PYTHONDONTWRITEBYTECODE=1
           if [ ! -x "${SIGNET_EVAL_BINARY}" ]; then
             echo "Missing release binary: ${SIGNET_EVAL_BINARY}" >&2
             exit 1
@@ -54,6 +56,7 @@ jobs:
           python3 tests/test_pr15_behavior.py || status=1
           python3 tests/test_ensure_behavior.py || status=1
           python3 tests/test_mcp_behavior.py || status=1
+          SIGNET_DECIDE_WRAPPER="${GITHUB_WORKSPACE}/hooks/signet-decide" python3 -B tests/test_decision_hook.py || status=1
           exit "${status}"
       - name: Verify packaged source and embedded adapter
         run: cargo +stable package --locked

@@ -1,4 +1,6 @@
 mod claude_install;
+#[cfg(unix)]
+mod decision;
 mod hook;
 mod integration;
 mod policy;
@@ -22,7 +24,7 @@ use std::path::PathBuf;
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Option<Command>,
+    command: Option<Mode>,
 
     /// Path to system policy file
     #[arg(long, default_value = "~/.signet/policy.yaml")]
@@ -35,6 +37,19 @@ struct Cli {
     /// Hook protocol adapter: claude, codex, codex-permission, antigravity, opencode, cursor, or muse
     #[arg(long, default_value = "claude")]
     adapter: String,
+}
+
+#[derive(Subcommand)]
+enum Mode {
+    /// Ask the decision service (internal wrapper protocol)
+    Decide {
+        #[arg(long, value_parser = ["claude", "codex"])]
+        host: String,
+        #[arg(long)]
+        settings: Option<PathBuf>,
+    },
+    #[command(flatten)]
+    Existing(Command),
 }
 
 #[derive(Subcommand)]
@@ -177,6 +192,14 @@ fn secret_mask_status() -> String {
 
 fn run() -> i32 {
     let cli = Cli::parse();
+    let command = match cli.command {
+        #[cfg(not(unix))]
+        Some(Mode::Decide { .. }) => return 1,
+        #[cfg(unix)]
+        Some(Mode::Decide { host, settings }) => return decision::run(host, settings),
+        Some(Mode::Existing(command)) => Some(command),
+        None => None,
+    };
     let policy_path = expand_home(&cli.policy_path);
     let rules_path = expand_home(&cli.rules_path);
     let adapter = match hook::HookAdapter::parse(&cli.adapter) {
@@ -187,7 +210,7 @@ fn run() -> i32 {
         }
     };
 
-    match cli.command {
+    match command {
         Some(Command::Integration { action }) => {
             integration::run(action, &policy_path, &rules_path)
         }

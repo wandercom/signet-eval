@@ -1,0 +1,120 @@
+#!/usr/bin/perl
+use strict;
+use Errno qw(EINTR);
+use POSIX qw(setpgid _exit WNOHANG);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
+use Encode qw(decode FB_CROAK);
+
+sub block {
+    print STDERR "signet-decide: block: $_[0]\n";
+    exit 2;
+}
+
+my $start = clock_gettime(CLOCK_MONOTONIC);
+my %args;
+while (@ARGV) {
+    my $key = shift;
+    block('usage') unless $key =~ /\A--(?:host|settings|deadline)\z/
+        && !exists $args{$key} && @ARGV && length($ARGV[0]) && $ARGV[0] !~ /^--/;
+    $args{$key} = shift;
+}
+my $host = $args{'--host'} // '';
+my $deadline = $args{'--deadline'} // 8;
+block('usage') unless $host =~ /\A(?:claude|codex)\z/
+    && $deadline =~ /\A(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\z/
+    && $deadline > 0 && $deadline <= 86400;
+my $binary = $ENV{SIGNET_EVAL_BINARY} // 'signet-eval';
+my @command = ($binary, 'decide', '--host', $host);
+push @command, "--settings=$args{'--settings'}" if exists $args{'--settings'};
+
+# A pipe keeps all untrusted output in memory. Keep the leader unreaped until
+# EOF so a descendant holding stdout open cannot escape the group deadline.
+pipe(my $reader, my $writer) or block('hook-missing');
+my $pid = fork();
+block('hook-missing') unless defined $pid;
+if (!$pid) {
+    close $reader;
+    open STDERR, '>', '/dev/null' or _exit(126);
+    open STDOUT, '>&', $writer or _exit(126);
+    close $writer;
+    defined setpgid(0, 0) or _exit(126);
+    exec { $binary } @command;
+    syswrite STDOUT, "exec-failed\n";
+    _exit(127);
+}
+close $writer;
+# Also try in the parent to cover the interval before the child runs.
+setpgid($pid, $pid);
+sub stop_group {
+    kill 9, -$pid;
+    kill 9, $pid;
+    # A process stuck in kernel I/O may not exit immediately after SIGKILL.
+    my $until = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+    while (clock_gettime(CLOCK_MONOTONIC) < $until) {
+        my $done = waitpid($pid, WNOHANG);
+        last if $done == $pid || ($done < 0 && $! != EINTR);
+        sleep(0.005);
+    }
+    block($_[0]);
+}
+# All timeout decisions are synchronous and precede reaping the leader.
+# No signal handler can race PID reuse after waitpid.
+sub remaining {
+    my $seconds = $deadline - (clock_gettime(CLOCK_MONOTONIC) - $start);
+    stop_group('hook-timeout') if $seconds <= 0;
+    return $seconds;
+}
+my $output = '';
+while (1) {
+    my $readable = '';
+    vec($readable, fileno($reader), 1) = 1;
+    my $ready = select($readable, undef, undef, remaining());
+    if (!defined $ready || $ready < 0) {
+        next if $! == EINTR;
+        stop_group('hook-bad-output');
+    }
+    next unless $ready;
+    my $left = 1048576 - length($output);
+    my $count = sysread($reader, my $chunk, $left < 16384 ? $left + 1 : 16384);
+    next if !defined $count && $! == EINTR;
+    stop_group('hook-bad-output') unless defined $count;
+    last unless $count;
+    stop_group('hook-bad-output') if length($output) + $count > 1048576;
+    $output .= $chunk;
+}
+# EOF can arrive long before exit. Poll only during this interval.
+my $status;
+while (1) {
+    remaining();
+    my $done = waitpid($pid, WNOHANG);
+    $status = $?;
+    last if $done == $pid;
+    block('hook-bad-output') if $done < 0;
+    my $left = remaining();
+    sleep($left < 0.005 ? $left : 0.005);
+}
+block('hook-timeout') if clock_gettime(CLOCK_MONOTONIC) - $start >= $deadline;
+block('hook-killed') if $status & 127;
+block('hook-missing') if $status == (127 << 8) && $output eq "exec-failed\n";
+block('hook-bad-output') if $status;
+# Require exactly one complete, versioned TSV record and a clean exit.
+$output =~ /\Asignet-decision-v1\t([a-z-]+)\t([^\t\r\n]*)\tend\n\z/
+    or block('hook-bad-output');
+my ($result, $detail) = ($1, $2);
+block('hook-bad-output') if length($detail) && $result ne 'decision-denied';
+exit 0 if $result eq 'yes';
+if ($host eq 'claude' && $result eq 'yes-allow') {
+    print qq({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}\n);
+    exit 0;
+}
+if ($result =~ /\A(settings-unreadable|no-service-address|input-unreadable|service-unreachable|service-timeout|service-bad-answer)\z/) {
+    block($1);
+}
+if ($result eq 'decision-denied') {
+    my $copy = $detail;
+    my $text = eval { decode('UTF-8', $copy, FB_CROAK) };
+    block('hook-bad-output') unless defined $text && length($text) <= 300
+        && $text !~ /[\p{Cc}\x{2028}\x{2029}]/;
+    block(length($detail) ? "decision-denied: $detail" : 'decision-denied');
+}
+block('hook-bad-output');
