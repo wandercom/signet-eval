@@ -667,14 +667,23 @@ MIT
 
 ## Decision-service hook for macOS and Linux
 
-For centralized authorization, register [signet-decide](hooks/signet-decide)
-for every PreToolUse event. The wrapper runs the separate `signet-eval decide`
-mode, which sends the full tool input and call metadata to a trusted local
-AuthZEN service over a Unix socket. It uses no local rules, vault or cache.
-Only HTTP 200 with a single top-level boolean `decision` of `true` permits
-the call. Codex receives silent success. Claude Code receives an explicit
-allow by default. Set `claude.on_yes` to `prompt` to keep Claude Code's own
-permission flow after a yes.
+**This hook is an extra check, not an enforcement boundary.** When it runs to
+completion, it blocks every tool call that lacks an explicit yes from the
+decision service. It cannot enforce a denial when the host skips the hook,
+times it out, or loses it before a decision arrives; in those cases the host
+decides, and the tool may run. Protected actions need a separate control that
+denies by default. This hook does not provide one.
+
+To ask a decision service about tool calls, register
+[signet-decide](hooks/signet-decide) for every PreToolUse event. The wrapper
+runs the separate `signet-eval decide` mode, which sends the full tool input
+and call metadata to a trusted local AuthZEN service over a Unix socket. It
+uses no local rules, vault or cache. When the hook completes, only HTTP 200
+with a single top-level boolean `decision` of `true` produces a yes; every
+other answer or failure the wrapper sees produces a block. On a yes, Codex
+receives silent success. Claude Code receives an explicit allow by default.
+Set `claude.on_yes` to `prompt` to keep Claude Code's own permission flow
+after a yes.
 
 Put the executable wrapper and binary on PATH, or use an absolute wrapper
 path and set `SIGNET_EVAL_BINARY` to the binary path. The wrapper requires system
@@ -687,8 +696,9 @@ signet-decide --host claude --deadline 8 || exit 2
 signet-decide --host codex --deadline 8 || exit 2
 ```
 
-Register the line for your host. Keep `|| exit 2` so the shell blocks even
-if it cannot start the wrapper. To specify a settings file, add
+Register the line for your host. Keep `|| exit 2` so that a wrapper the
+shell cannot start is reported to the host as a block. This only helps
+when the host runs the hook and waits for its result. To specify a settings file, add
 `--settings FILE` before `||`. The file must be at most 1 MiB.
 
 Prevent the agent from modifying or replacing the wrapper, binary, settings
