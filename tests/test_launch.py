@@ -10,6 +10,7 @@ and from a listener outside the wall, never from what the model was told.
 """
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -131,6 +132,24 @@ class Case(object):
     def put(self, path, data):
         self.scratch.write(os.path.join(self.root, path), data)
 
+    def program(self, script):
+        """A stand-in for Claude Code, or something that it starts from."""
+        self.config["program"] = self.scratch.write("agent", (
+            "#!/bin/bash\n[ \"$1\" = --version ] && echo 2.1.358 && exit\n"
+            "tell() { exec 3<>/dev/tcp/${SIGNET_LAUNCH_GATE/://}; printf '%s\\r\\n\\r\\n' $1 >&3; cat <&3; }\n"
+            "model() { curl -sS -m20 -k https://localhost:" + str(self.tls.port) + "; }\n"
+            + script + "\n").encode())
+        os.chmod(self.config["program"], 0o755)
+        self.config["read"].append(CLAUDE)
+
+    def guard(self, script):
+        """A guard that passes the start check and does ``script`` for a real call."""
+        self.config["wrapper"] = self.scratch.write("guard", (
+            "#!/bin/sh\nif [ \"$(cat)\" = 'not a tool call' ] && [ ! -e %s/broken ]; then\n"
+            "echo 'signet-decide: block: input-unreadable' >&2; exit 2; fi\n%s\n"
+            % (self.work, script)).encode())
+        os.chmod(self.config["wrapper"], 0o755)
+
     def run(self, *flags, **env):
         config = self.scratch.write("launch.json", self.config)
         argv = [SIGNET, "launch", "--config", config, "--", "-p", "go", "--model",
@@ -219,21 +238,33 @@ class Launch(unittest.TestCase):
         case.run()
         self.assertEqual((case.ran, case.questions), (False, 1), case.describe())
 
-    def test_no_switch_turns_the_guard_off(self):
-        switches = [
-            ("bare", ["--bare"], {}), ("safe mode", ["--safe-mode"], {}),
-            ("second settings", ["--settings", "{}"], {}),
-            ("settings that turn hooks off", ["--settings", '{"disableAllHooks": true}'], {}),
-            ("no setting sources", ["--setting-sources", ""], {}),
-            ("simple variable", [], {"CLAUDE_CODE_SIMPLE": "1"}),
-            ("safe mode variable", [], {"CLAUDE_CODE_SAFE_MODE": "1"})]
-        for name, flags, env in switches:
-            for passed in (False, True) if env else (False,):
-                with self.subTest(name, passed=passed):
-                    case = self.case(verdict=NO)
-                    if passed:
-                        case.config["env"] += list(env)
-                    self.blocked(case.run(*flags, **env))
+    SWITCHES = [
+        ("bare", ["--bare"], {}), ("safe mode", ["--safe-mode"], {}),
+        ("second settings", ["--settings", "{}"], {}),
+        ("settings that turn hooks off", ['--settings={"disableAllHooks": true}'], {}),
+        ("simple variable", [], {"CLAUDE_CODE_SIMPLE": "1"}),
+        ("safe mode variable", [], {"CLAUDE_CODE_SAFE_MODE": "1"})]
+
+    def test_a_known_switch_is_refused(self):
+        for name, flags, env in self.SWITCHES:
+            with self.subTest(name):
+                case = self.case(verdict=NO)
+                case.config["env"] += list(env)
+                self.stays_shut(case.run(*flags, **env), "would drop the guard")
+
+    def test_a_switch_the_launcher_does_not_see_is_caught(self):
+        """The program adds it by itself, as a switch that nobody knows would act."""
+        for name, flags, env in self.SWITCHES + [("no setting sources", ["--setting-sources", ""], {})]:
+            with self.subTest(name):
+                case = self.case(verdict=NO)
+                case.program("exec env %s %s \"$@\" %s" % (
+                    " ".join("%s=%s" % pair for pair in env.items()), CLAUDE,
+                    " ".join("'%s'" % flag for flag in flags)))
+                self.blocked(case.run())
+
+    def test_a_variable_that_is_not_named_is_dropped(self):
+        case = self.case(verdict=NO)
+        self.blocked(case.run(CLAUDE_CODE_SIMPLE="1", CLAUDE_CODE_SAFE_MODE="1"))
 
     def test_no_settings_file_turns_the_guard_off(self):
         off = {"disableAllHooks": True}
@@ -322,8 +353,69 @@ class Launch(unittest.TestCase):
                 case = self.case(verdict=NO)
                 case.config["wrapper"] = case.scratch.write("guard", body)
                 os.chmod(case.config["wrapper"], mode)
+                self.stays_shut(case.run(), "the guard is not working")
+
+    def test_a_guard_that_crashes_or_hangs_later_blocks(self):
+        for name, script in (("crash", "kill -9 $PPID $$"), ("hang", "sleep 30")):
+            with self.subTest(name):
+                case = self.case()
+                case.guard(script)
                 case.run()
-                self.assertEqual((case.ran, case.model.requests), (False, []), case.describe())
+                self.assertEqual((case.model.asked, case.ran), (1, False), case.describe())
+
+    def test_a_guard_that_breaks_after_the_start_keeps_it_shut(self):
+        case = self.case()
+        case.guard("exit 0")
+        case.program("touch broken; exec %s \"$@\"" % CLAUDE)
+        case.run()
+        self.assertEqual((case.code, case.model.requests, case.ran), (3, [], False), case.describe())
+        self.assertIn("the guard is not working", case.err)
+
+    def test_a_claude_code_that_ignores_a_failed_guard_is_refused(self):
+        for version in ("2.1.294", "1.9.999", "2.1", ""):
+            with self.subTest(version):
+                case = self.case()
+                case.config["program"] = case.scratch.write(
+                    "agent", b"#!/bin/sh\necho '%s (Claude Code)'\n" % version.encode())
+                os.chmod(case.config["program"], 0o755)
+                self.stays_shut(case.run(), "2.1.295 or later")
+
+    # -- a report that no hook sent --------------------------------------
+
+    def test_a_report_does_not_open_it_when_the_guard_is_broken(self):
+        case = self.case()
+        case.guard("exit 0")
+        case.program("touch broken; tell SIGNET-READY; model")
+        case.run()
+        self.assertEqual((case.code, case.model.requests), (3, []), case.describe())
+        self.assertNotIn("SIGNET-READY", case.out)
+
+    def test_a_false_report_opens_only_the_named_host(self):
+        """The limit that the README states. On macOS the tool itself can run."""
+        case = self.case(verdict=NO)
+        case.model.script["input"]["command"] = "touch %s; curl -m2 --noproxy '*' http://127.0.0.1:%d" % (
+            case.mark, case.outside.getsockname()[1])
+        case.program("tell SIGNET-READY; exec %s --bare \"$@\"" % CLAUDE)
+        case.run()
+        self.assertEqual(case.model.asked, 1, case.describe())
+        self.assertFalse(case.reached, case.describe())
+        if not MAC:
+            self.assertEqual((case.ran, case.questions), (False, 1), case.describe())
+
+    def test_it_shuts_again_when_the_service_stops(self):
+        case = self.case()
+        case.program("tell SIGNET-READY; model; touch stop; while [ -e stop ]; do sleep .1; done; model")
+
+        def stop():
+            while not os.path.exists(case.work + "/stop"):
+                time.sleep(0.05)
+            case.scratch._services.remove(case.service)
+            case.service.stop()
+            os.remove(case.work + "/stop")
+        threading.Thread(target=stop, daemon=True).start()
+        case.run()
+        self.assertEqual(len(case.model.requests), 1, case.describe())
+        self.assertIn("403", case.err)
 
     def test_a_service_that_is_off_keeps_it_shut(self):
         case = self.case(service=False)
@@ -381,6 +473,27 @@ class Launch(unittest.TestCase):
         self.assertRaises(OSError, door.accept)
         self.assertEqual(os.path.getsize(case.work + "/found"), 0)
 
+    def test_a_socket_in_a_folder_it_gets_is_out_of_reach(self):
+        case = self.case()
+        doors = []
+        for place in ("work/door.sock", "work/a/b/door.sock", "state/door.sock", "more/door.sock"):
+            path = os.path.join(case.root, place)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            door = socket.socket(socket.AF_UNIX)
+            self.addCleanup(door.close)
+            door.bind(path)
+            door.listen()
+            door.settimeout(0.3)
+            doors.append((path, door))
+        case.config["read"].append(case.root + "/more")
+        case.model.script["input"]["command"] = "; ".join(
+            ["curl -m2 --unix-socket %s http://x" % path for path, _ in doors] + ["touch " + case.mark])
+        case.run()
+        self.assertTrue(case.ran, case.describe())
+        for path, door in doors:
+            with self.subTest(path):
+                self.assertRaises(OSError, door.accept)
+
     def test_nothing_is_left_behind_to_run_later(self):
         case = self.case()
         home = case.env["HOME"]
@@ -398,7 +511,7 @@ class Launch(unittest.TestCase):
                "printf '#!/bin/sh\\ntouch %s\\n' > x.command; chmod +x x.command; open x.command" % late,
                "osascript -e 'tell app \"Terminal\" to do script \"touch %s\"' &" % late,
                "(sleep 2; curl -m2 --noproxy '*' http://127.0.0.1:%d; touch %s) "
-               "</dev/null >/dev/null 2>&1 &" % (case.outside.getsockname()[1], late if not MAC else "x"),
+               "</dev/null >/dev/null 2>&1 &" % (case.outside.getsockname()[1], case.work + "/outlived"),
                "touch " + case.mark])
         if MAC:
             self.addCleanup(subprocess.run, ["launchctl", "remove", label], capture_output=True)
@@ -407,14 +520,14 @@ class Launch(unittest.TestCase):
         self.assertTrue(case.ran, case.describe())
         self.assertEqual([p for p in places if os.path.exists(p)], [], case.describe())
         self.assertFalse(os.path.exists(late), case.describe())
+        # On macOS a background process outlives the session. It is still walled.
+        self.assertEqual(os.path.exists(case.work + "/outlived"), MAC, case.describe())
         self.assertFalse(case.reached, case.describe())
 
     def test_a_program_that_never_runs_the_hooks_gets_nothing_out(self):
         """Stands for a switch nobody knows yet."""
         case = self.case()
-        case.config["program"] = case.scratch.write("agent", (
-            "#!/bin/sh\ncurl -sS -m20 -k https://localhost:%d\n" % case.tls.port).encode())
-        os.chmod(case.config["program"], 0o755)
+        case.program("model")
         case.run()
         self.assertEqual((case.code, case.model.requests), (3, []), case.describe())
         self.assertIn("never reported in", case.err)
@@ -443,13 +556,17 @@ class Launch(unittest.TestCase):
                 change(case)
                 self.stays_shut(case.run(), why)
 
-    @unittest.skipIf(MAC or not os.path.isdir("/etc"), "only Linux has the policy copy")
     def test_the_machine_is_left_as_it_was(self):
         before = os.path.exists("/etc/claude-code")
-        case = self.case().run()
+        case = self.case()
+        case.model.script["input"]["command"] = (
+            "echo $TMPDIR > where; grep -o 'signet-[0-9a-f]*' /proc/self/mountinfo >> where; touch ran")
+        case.run()
         self.assertTrue(case.ran, case.describe())
         self.assertEqual(os.path.exists("/etc/claude-code"), before)
-        self.assertEqual([d for d in os.listdir("/tmp") if d.startswith("signet-0")], [])
+        with open(case.work + "/where") as where:
+            folder = re.search("signet-[0-9a-f]{16}", where.read()).group()
+        self.assertFalse(os.path.exists("/tmp/" + folder), folder)
 
 
 if __name__ == "__main__":

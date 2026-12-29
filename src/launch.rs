@@ -2,8 +2,9 @@
 //!
 //! The hook in `decision` can only stop a call when the host runs it. Here the
 //! host runs without a network of its own. The one way out is a proxy in this
-//! process, which reaches only the configured hosts, and nothing at all until
-//! the hooks loaded by that very host have shown that they work.
+//! process, which reaches only the configured hosts. It stays shut until a hook
+//! of the started host reports in, and this process has then tried the guard
+//! itself. That a hook ran is the one part code inside could make up.
 use crate::decision;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -16,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         Arc, Mutex,
     },
     thread,
@@ -25,9 +26,19 @@ use std::{
 
 const GATE: &str = "SIGNET_LAUNCH_GATE";
 const READY: &str = "SIGNET-READY";
+const FAILED: &str = "SIGNET-FAILED";
 /// How long a connection waits for the guard before it is refused.
 const PATIENCE: Duration = Duration::from_secs(5);
 const HEAD: usize = 8192;
+/// How long a connection may take to say what it wants.
+const HELLO: Duration = Duration::from_secs(10);
+/// Connections at one time, for each way through the wall.
+const CROWD: usize = 256;
+/// The first version that blocks a tool when its hook crashes or runs out of time.
+const OLDEST: [u64; 3] = [2, 1, 295];
+/// Switches and variables that drop the hooks, or replace the settings with them.
+const SWITCHES: [&str; 3] = ["--bare", "--safe-mode", "--settings"];
+const SWITCH_VARS: [&str; 2] = ["CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SAFE_MODE"];
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Deserialize)]
@@ -75,6 +86,10 @@ pub fn run(config: &Path, args: &[String]) -> i32 {
 }
 
 fn launch(file: &Path, args: &[String]) -> Result<i32> {
+    let switch = |a: &&String| SWITCHES.contains(&a.split('=').next().unwrap_or(a));
+    if let Some(found) = args.iter().find(switch) {
+        return Err(format!("{found} would drop the guard"));
+    }
     let text = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let config: Config =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -85,10 +100,13 @@ fn launch(file: &Path, args: &[String]) -> Result<i32> {
         .collect::<Result<BTreeSet<_>>>()?;
     let run = RunDir::new()?;
     let plan = plan(file, config, run.0.clone())?;
-    decision::probe(&plan.guard[1])
-        .map_err(|code| format!("the decision service is not answering: {code}"))?;
+    new_enough(&plan)?;
+    let guard = guard(&plan);
+    check(&plan.guard[1], &guard).map_err(|why| format!("the guard is not working: {why}"))?;
     let gate = Arc::new(Gate {
         hosts,
+        settings: plan.guard[1].clone(),
+        guard,
         ..Gate::default()
     });
     // A cached copy of an organization's settings could have been written by an
@@ -109,17 +127,43 @@ fn launch(file: &Path, args: &[String]) -> Result<i32> {
     for target in &refused {
         eprintln!("signet-eval launch: refused a connection to {target}");
     }
-    if gate.starved.load(SeqCst) && !gate.open.load(SeqCst) {
-        eprintln!(
-            "signet-eval launch: the guard never reported in, so nothing was let out. \
-             If a prompt was sent, a switch or a settings file turned the hooks off."
-        );
+    let trouble = gate.trouble.lock().map(|t| t.clone()).unwrap_or_default();
+    if let (false, Some(why)) = (gate.open.load(SeqCst), trouble) {
+        eprintln!("signet-eval launch: {why}, so nothing was let out.");
         return Ok(3);
     }
     Ok(status.code().unwrap_or(1))
 }
 
+/// An older Claude Code runs the tool when the guard is killed or too slow.
+fn new_enough(plan: &Plan) -> Result<()> {
+    let out = Command::new(&plan.program)
+        .arg("--version")
+        .env_clear()
+        .env("HOME", &plan.run)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{}: {e}", plan.program.display()))?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    let word = said.split_whitespace().next().unwrap_or("");
+    let version: Vec<u64> = word.split('.').filter_map(|n| n.parse().ok()).collect();
+    if version.len() == 3 && version[..] >= OLDEST[..] {
+        return Ok(());
+    }
+    let [a, b, c] = OLDEST;
+    Err(format!(
+        "Claude Code {a}.{b}.{c} or later is needed, and it answered {word:?}"
+    ))
+}
+
 fn plan(file: &Path, config: Config, run: PathBuf) -> Result<Plan> {
+    if let Some(name) = config
+        .env
+        .iter()
+        .find(|n| SWITCH_VARS.contains(&n.as_str()))
+    {
+        return Err(format!("{name} would drop the guard"));
+    }
     let home = real(Path::new(&env::var_os("HOME").ok_or("HOME is not set")?))?;
     let workspace = real(&env::current_dir().map_err(|e| e.to_string())?)?;
     let signet = real(&env::current_exe().map_err(|e| e.to_string())?)?;
@@ -211,11 +255,8 @@ fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
-/// The settings that carry the guard, and the start check that has to pass before
-/// anything gets out. Lower settings files can set variables for the hooks too,
-/// and some of those load other code into the shell or run another program in its
-/// place. These values win over them, and each hook drops all the rest.
-fn guarded(plan: &Plan) -> Value {
+/// The guard's command line, with an environment of its own.
+fn guard(plan: &Plan) -> String {
     let [wrapper, settings, signet] = plan.guard.each_ref().map(|p| quote(&text(p)));
     // Who asks and why is settled by whoever starts the agent.
     let asker: String = ["PERSON", "SOURCE_KIND", "SOURCE_REF"]
@@ -223,9 +264,18 @@ fn guarded(plan: &Plan) -> Value {
         .iter()
         .filter_map(|n| Some(format!("{n}={} ", quote(&env::var(n).ok()?))))
         .collect();
-    let guard = format!(
+    format!(
         "/usr/bin/env -i {asker}SIGNET_EVAL_BINARY={signet} {wrapper} --host claude --settings {settings} --deadline 8 || exit 2"
-    );
+    )
+}
+
+/// The settings that carry the guard, and the start check that has to pass before
+/// anything gets out. Lower settings files can set variables for the hooks too,
+/// and some of those load other code into the shell or run another program in its
+/// place. These values win over them, and each hook drops all the rest.
+fn guarded(plan: &Plan) -> Value {
+    let guard = guard(plan);
+    let [_, settings, signet] = plan.guard.each_ref().map(|p| quote(&text(p)));
     let ready = format!(
         "/usr/bin/env -i {GATE}=\"${GATE}\" {signet} launch-ready --settings {settings} --guard {} || exit 2",
         quote(&guard)
@@ -244,19 +294,35 @@ fn guarded(plan: &Plan) -> Value {
     })
 }
 
-/// Runs as a hook of the started host. The guard must refuse a call it cannot
-/// read, which shows that it starts, reads its settings and can block, and
-/// asks nobody anything. Then the service must accept a connection.
+/// Runs as a hook of the started host. It tries the guard from in here, where
+/// the host uses it, and tells the gate, which then tries it for itself.
 pub fn ready(settings: &Path, guard: &str) -> i32 {
-    match check(settings, guard) {
-        Ok(()) => 0,
-        Err(why) => {
-            eprintln!("signet-eval launch: the guard is not working: {why}");
-            2
-        }
-    }
+    let tried = check(settings, guard);
+    let report = || -> io::Result<String> {
+        let gate = env::var(GATE).map_err(io::Error::other)?;
+        let mut gate = TcpStream::connect(gate)?;
+        let mut reply = String::new();
+        write!(
+            gate,
+            "{}\r\n\r\n",
+            if tried.is_ok() { READY } else { FAILED }
+        )?;
+        gate.read_to_string(&mut reply)?;
+        Ok(reply)
+    };
+    let why = match (&tried, report()) {
+        (Ok(()), Ok(reply)) if reply == READY => return 0,
+        (Err(why), _) => why.clone(),
+        (_, Ok(reply)) => reply,
+        (_, Err(e)) => e.to_string(),
+    };
+    eprintln!("signet-eval launch: the guard is not working: {why}");
+    2
 }
 
+/// The guard must refuse a call it cannot read, which shows that it starts, reads
+/// its settings and can block, and asks nobody anything. Then the service must
+/// accept a connection.
 fn check(settings: &Path, guard: &str) -> Result<()> {
     let mut child = Command::new("/bin/sh")
         .args(["-c", guard])
@@ -274,13 +340,7 @@ fn check(settings: &Path, guard: &str) -> Result<()> {
     if out.status.code() != Some(2) || said != "signet-decide: block: input-unreadable\n" {
         return Err(format!("it answered {:?} {said:?}", out.status.code()));
     }
-    decision::probe(settings)?;
-    let gate = env::var(GATE).map_err(|_| "it was not started by signet-eval launch")?;
-    let mut gate = TcpStream::connect(gate).map_err(|e| e.to_string())?;
-    let mut reply = String::new();
-    write!(gate, "{READY}\r\n\r\n").map_err(|e| e.to_string())?;
-    gate.read_to_string(&mut reply).map_err(|e| e.to_string())?;
-    (reply == READY).then_some(()).ok_or("no gate".into())
+    Ok(decision::probe(settings)?)
 }
 
 // ---- the way out ----
@@ -288,26 +348,55 @@ fn check(settings: &Path, guard: &str) -> Result<()> {
 #[derive(Default)]
 struct Gate {
     hosts: BTreeSet<String>,
+    settings: PathBuf,
+    guard: String,
     open: AtomicBool,
-    starved: AtomicBool,
+    trouble: Mutex<Option<String>>,
     refused: Mutex<BTreeSet<String>>,
 }
 
 impl Gate {
+    fn trouble(&self, why: String) {
+        if let Ok(mut trouble) = self.trouble.lock() {
+            *trouble = Some(why);
+        }
+    }
+
+    /// The word of a hook is not enough. Whoever sent it, the guard and its
+    /// service are tried here, outside the wall.
+    fn report(&self, line: &str) -> String {
+        let tried = match line {
+            READY => check(&self.settings, &self.guard),
+            _ => Err("it failed inside the wall".into()),
+        };
+        match tried {
+            Ok(()) => {
+                self.open.store(true, SeqCst);
+                READY.into()
+            }
+            Err(why) => {
+                self.trouble(format!("the guard is not working: {why}"));
+                why
+            }
+        }
+    }
+
     fn serve(&self, mut agent: Box<dyn Duplex>) -> io::Result<()> {
         let mut head = Vec::new();
         let mut byte = [0];
+        let until = Instant::now() + HELLO;
+        agent.hurry(Some(HELLO))?;
         while !head.ends_with(b"\r\n\r\n") {
-            if head.len() == HEAD || agent.read(&mut byte)? == 0 {
+            if head.len() == HEAD || Instant::now() > until || agent.read(&mut byte)? == 0 {
                 return Ok(());
             }
             head.push(byte[0]);
         }
+        agent.hurry(None)?;
         let line = String::from_utf8_lossy(&head);
         let line = line.lines().next().unwrap_or("");
-        if line == READY {
-            self.open.store(true, SeqCst);
-            return agent.write_all(READY.as_bytes());
+        if line == READY || line == FAILED {
+            return agent.write_all(self.report(line).as_bytes());
         }
         let target = match line.split(' ').collect::<Vec<_>>()[..] {
             ["CONNECT", target, _] => target.to_ascii_lowercase(),
@@ -325,10 +414,14 @@ impl Gate {
         let until = Instant::now() + PATIENCE;
         while !self.open.load(SeqCst) {
             if Instant::now() >= until {
-                self.starved.store(true, SeqCst);
+                self.trouble("the guard never reported in".into());
                 return agent.write_all(b"HTTP/1.1 403 The guard has not reported in\r\n\r\n");
             }
             thread::sleep(Duration::from_millis(20));
+        }
+        // Ready once is not ready for good.
+        if decision::probe(&self.settings).is_err() {
+            return agent.write_all(b"HTTP/1.1 403 The decision service is not answering\r\n\r\n");
         }
         let reached = target
             .to_socket_addrs()?
@@ -346,6 +439,7 @@ impl Gate {
 trait Duplex: Read + Write + Send {
     fn twin(&self) -> io::Result<Box<dyn Duplex>>;
     fn finish(&self);
+    fn hurry(&self, limit: Option<Duration>) -> io::Result<()>;
 }
 macro_rules! duplex {
     ($($stream:ty),*) => {$(impl Duplex for $stream {
@@ -354,6 +448,9 @@ macro_rules! duplex {
         }
         fn finish(&self) {
             let _ = self.shutdown(std::net::Shutdown::Write);
+        }
+        fn hurry(&self, limit: Option<Duration>) -> io::Result<()> {
+            self.set_read_timeout(limit)
         }
     })*};
 }
@@ -372,18 +469,28 @@ fn join(a: Box<dyn Duplex>, b: Box<dyn Duplex>) -> io::Result<()> {
     Ok(())
 }
 
-/// Hands every connection to `serve` on a thread of its own.
+/// Hands every connection to `serve` on a thread of its own. Over the limit it
+/// is closed, and a guard that can't reach its service blocks.
 fn accept<S: Duplex + 'static>(
     mut next: impl FnMut() -> io::Result<S> + Send + 'static,
     serve: impl Fn(Box<dyn Duplex>) -> io::Result<()> + Send + Sync + 'static,
 ) {
     let serve = Arc::new(serve);
+    let busy = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || loop {
         match next() {
+            Ok(_) if busy.load(SeqCst) >= CROWD => {}
             Ok(stream) => {
-                let serve = serve.clone();
-                let work = move || drop(serve(Box::new(stream)));
-                let _ = thread::Builder::new().spawn(work);
+                let (serve, busy) = (serve.clone(), busy.clone());
+                busy.fetch_add(1, SeqCst);
+                let done = busy.clone();
+                let work = move || {
+                    let _ = serve(Box::new(stream));
+                    busy.fetch_sub(1, SeqCst);
+                };
+                if thread::Builder::new().spawn(work).is_err() {
+                    done.fetch_sub(1, SeqCst);
+                }
             }
             Err(_) => thread::sleep(Duration::from_millis(50)),
         }
@@ -490,6 +597,10 @@ fn walled(plan: &Plan, gate: &Arc<Gate>) -> Result<Command> {
     for path in plan.guard.iter().chain([&plan.program]) {
         add(&["--ro-bind", &text(path), &text(path)]);
     }
+    // A mounted folder brings its sockets along, and they work without a network.
+    for path in sockets_within(plan)? {
+        add(&["--ro-bind", "/dev/null", &text(&path)]);
+    }
     // The agent sees a stand-in at each socket's own path. It outlives a
     // restart of the service, and shows nothing else that is in the folder.
     for (n, (named, real)) in plan.sockets.iter().enumerate() {
@@ -520,6 +631,45 @@ fn walled(plan: &Plan, gate: &Arc<Gate>) -> Result<Command> {
     let mut command = Command::new("bwrap");
     command.args(wall);
     Ok(command)
+}
+
+/// Every socket in a folder that the agent gets. Folders of the system are too
+/// large to search, so for those it is the kernel's list of sockets in use.
+#[cfg(target_os = "linux")]
+fn sockets_within(plan: &Plan) -> Result<Vec<PathBuf>> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let fail = |p: &Path, e: io::Error| format!("{}: {e}", p.display());
+    let owner = |p: &Path| p.symlink_metadata().map(|m| m.uid()).ok();
+    let mut found = BTreeSet::new();
+    let mut folders = vec![plan.workspace.clone(), plan.state.clone()];
+    folders.extend(plan.read.iter().chain(&plan.write).cloned());
+    while let Some(dir) = folders.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotADirectory => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            // Someone else's locked folder stays locked for the agent as well.
+            Err(_) if owner(&dir) != owner(&plan.run) => continue,
+            Err(e) => return Err(fail(&dir, e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| fail(&dir, e))?;
+            match entry.file_type().map_err(|e| fail(&dir, e))? {
+                kind if kind.is_dir() => folders.push(entry.path()),
+                kind if kind.is_socket() => drop(found.insert(entry.path())),
+                _ => {}
+            }
+        }
+    }
+    let used = fs::read_to_string("/proc/net/unix").map_err(|e| e.to_string())?;
+    let used = used.lines().filter_map(|l| Some(&l[l.find(" /")? + 1..]));
+    let system = |p: &&str| ["/usr/", "/opt/", "/etc/"].iter().any(|d| p.starts_with(d));
+    found.extend(
+        used.filter(system)
+            .map(PathBuf::from)
+            .filter(|p| p.exists()),
+    );
+    Ok(found.into_iter().collect())
 }
 
 /// The machine's own policy with the guard added as the last of its parts. Claude

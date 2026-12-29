@@ -748,24 +748,28 @@ beginning with `signet-decide: block:`.
 
 The hook above can't stop a call when Claude Code skips it, and a switch such as
 `--bare` or `--safe-mode`, a second `--settings`, or a line in a settings file is
-enough for that. `signet-eval launch` starts Claude Code so that skipping the
-guard leaves it with nothing to work with:
+enough for that. `signet-eval launch` starts Claude Code behind a wall that holds
+without the guard, and lets nothing out until the guard has been tried:
 
 ```text
 cd PROJECT
 signet-eval launch --config LAUNCH.json -- [arguments for Claude Code]
 ```
 
-- **Start check.** It doesn't start when the wrapper, the binary, the decision
-  settings or the service is missing. Then Claude Code itself has to run the
-  guard, through its own hooks, before anything can reach the model. A switch or
-  a setting that drops the hooks leaves it with no model, whether or not the
-  switch is known here. The check asks the service nothing, so no owner gets a
-  question.
+- **Start check.** The launcher tries the guard and its service before it starts
+  anything, and refuses the switches above and a Claude Code older than 2.1.295,
+  which lets a tool run when its hook crashes. Then a hook of Claude Code has to
+  report in before anything can reach the model, so a switch or a setting that
+  drops the hooks leaves it with no model even when nobody knows that switch yet.
+  The launcher doesn't take the hook's word for it and tries the guard again. No
+  owner gets a question from these checks.
+- **While it runs.** The launcher tries the service before each new connection
+  out. A guard that crashes, hangs or can't reach its service blocks the tool.
 - **Wall.** Claude Code and everything it starts have no network. One proxy, in
   the launcher, reaches the hosts you name. They can write to the project, the
   state folder and what you name, and can't read your home folder. They see the
   service's socket and no other, so no login, keychain, Docker or SSH agent.
+  On Linux, sockets that are already in a folder it gets are covered up.
 - **Publishing** has to go through something outside the wall that asks the
   service itself. Name its socket in `sockets`.
 
@@ -785,12 +789,21 @@ unprivileged user namespaces. macOS uses the system's `sandbox-exec`. Adapt the
 
 Paths are absolute. It refuses a setup where the agent could write to the guard,
 its settings or the launch file, or to your whole home folder. The exit status is
-Claude Code's own, 2 when it was not started, and 3 when the guard never reported
-in. `SIGNET_DECISION_PERSON` and the two `SIGNET_DECISION_SOURCE_` variables are
+Claude Code's own, 2 when it was not started, and 3 when the guard failed or never
+reported in. `SIGNET_DECISION_PERSON` and the two `SIGNET_DECISION_SOURCE_` variables are
 taken from the shell you launch from, and nothing inside can change them.
 
 What it doesn't cover:
 
+- What happens on this machine before the check. The model is out of reach until
+  then, so no agent acts. But Claude Code writes its own files, and starts what
+  the settings in the project and the state folder name, such as a tool server or
+  a key helper. That code can already write where the agent can.
+- That same code can claim that a hook ran. The claim opens the named hosts only,
+  and only while the guard works. If the hooks were dropped as well, by a switch
+  that the launcher doesn't know, tools would run without the guard, still behind
+  the wall. On Linux the policy file keeps the hooks on even then for every switch
+  that was tried.
 - Claude Code started in any other way. Nothing stops a person from running
   `claude` directly.
 - What is sent to a host you named. The model's own host sees what the model
@@ -801,6 +814,9 @@ What it doesn't cover:
   because its policy place can't be filled for one process. The wall still holds
   for it, and an administrator can install the policy for the whole machine. On
   Linux it is guarded as well.
+- On macOS a background program can outlive the session. It stays behind the wall,
+  and the way out is gone.
+- On Linux, a socket that something outside puts in the project after the start.
 - An organization's served settings can take the place of the Linux policy. The
   guard is then given as on macOS. This was not tested with a real organization.
 - Codex, which has the hook but not this launcher.
