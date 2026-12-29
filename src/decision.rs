@@ -5,7 +5,7 @@ use std::{
     env, fs,
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc,
     thread,
     time::Duration,
@@ -37,6 +37,19 @@ fn override_value(name: &str, default: &str) -> String {
         .ok()
         .filter(|x| !x.is_empty())
         .unwrap_or_else(|| default.into())
+}
+
+/// The configured service socket.
+pub fn socket(file: &Path) -> Result<PathBuf> {
+    load_settings("claude", Some(file.into())).map(|s| s.socket.into())
+}
+
+/// Whether the service accepts a connection. Nothing is asked, so no question
+/// reaches an owner.
+pub fn probe(file: &Path) -> Result<()> {
+    UnixStream::connect(socket(file)?)
+        .map(drop)
+        .map_err(|_| "service-unreachable")
 }
 
 struct Settings {

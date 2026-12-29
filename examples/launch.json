@@ -1,0 +1,11 @@
+{
+  "program": "/opt/claude-code/bin/claude",
+  "wrapper": "/usr/local/bin/signet-decide",
+  "decision_settings": "/etc/example-company/decision.json",
+  "state": "/home/example-operator/.claude-walled",
+  "hosts": ["api.anthropic.com"],
+  "sockets": [],
+  "read": [],
+  "write": [],
+  "env": ["ANTHROPIC_API_KEY"]
+}

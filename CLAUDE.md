@@ -42,12 +42,14 @@ signet-eval proxy              # MCP proxy
 
 ```
 src/
-  main.rs          — CLI entry point (clap), 24 subcommands
+  main.rs          — CLI entry point (clap), 25 subcommands
   policy.rs        — Policy engine, condition functions, first-match-wins auth + advisory inject pass
   vault.rs         — Encrypted vault (Argon2id + AES-256-GCM), 3-tier, spending ledger, scoped credentials
   hook.rs          — Claude/Codex/Antigravity/OpenCode/Cursor/Muse hook I/O adapters (stdin JSON → stdout JSON)
   integration.rs   — versioned Kindex task admission, receipt ledger, read-only capability report
   claude_install.rs — explicit embedded-adapter installation; exact retirement, backups, no enforcement enablement
+  decision.rs      — `decide`: asks an AuthZEN service about one tool call; no local rules
+  launch.rs        — `launch`: starts Claude Code in a sandbox whose only way out opens once the guard has run
   redaction.rs     — pure sanitizer shared by diagnostic persistence and optional host projections
   mcp_server.rs    — MCP management server (17 tools, rmcp), locked-rule guards, auto-sign
   mcp_proxy.rs     — MCP proxy for upstream servers (rmcp), hot-reload policy
@@ -56,6 +58,7 @@ tests/
   integration_cli.rs   — CLI subcommand integration tests
   integration_protocol.rs — admission replay, scope/revision, policy and result-delivery tests
   integration_install.rs — isolated binary-only adapter install and safe retirement tests
+  test_launch.py   — launcher against real Claude Code, the OS sandbox and a pretend model
   claude_function_host.py — isolated real Claude host with synthetic local provider
 adapters/
   claude-function/ — optional TypeScript adapter; no runtime import by legacy clients
