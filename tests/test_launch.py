@@ -395,6 +395,8 @@ class Launch(unittest.TestCase):
                "echo 'touch %s' | at now" % late,
                "systemd-run --user touch %s" % late,
                "launchctl submit -l %s -- /usr/bin/touch %s" % (label, late),
+               "printf '#!/bin/sh\\ntouch %s\\n' > x.command; chmod +x x.command; open x.command" % late,
+               "osascript -e 'tell app \"Terminal\" to do script \"touch %s\"' &" % late,
                "(sleep 2; curl -m2 --noproxy '*' http://127.0.0.1:%d; touch %s) "
                "</dev/null >/dev/null 2>&1 &" % (case.outside.getsockname()[1], late if not MAC else "x"),
                "touch " + case.mark])
