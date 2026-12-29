@@ -1,6 +1,6 @@
 //! One-shot decision client. Only the wrapper interprets stdout.
-use serde::{Deserialize, Serialize};
-use serde_json::{json, value::RawValue, Value};
+use serde::{de::IgnoredAny, Deserialize};
+use serde_json::{json, Value};
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Read, Write},
@@ -59,8 +59,9 @@ fn load_settings(host: &str, file: Option<PathBuf>) -> Result<Settings> {
                 .map(|h| h.join(".signet/decision.json"))
         })
         .ok_or(SETTINGS)?;
-    let config: Value =
-        serde_json::from_slice(&fs::read(file).map_err(|_| SETTINGS)?).map_err(|_| SETTINGS)?;
+    let file = fs::File::open(file).map_err(|_| SETTINGS)?;
+    let text = bounded_text(file, LIMIT).ok_or(SETTINGS)?;
+    let config: Value = serde_json::from_str(&text).map_err(|_| SETTINGS)?;
     if !config.is_object()
         || ["service", "instruction_source", "claude"]
             .iter()
@@ -116,7 +117,8 @@ fn load_settings(host: &str, file: Option<PathBuf>) -> Result<Settings> {
 struct Call {
     hook_event_name: String,
     tool_name: String,
-    tool_input: Box<RawValue>,
+    #[serde(rename = "tool_input")]
+    _input: IgnoredAny,
     #[serde(default)]
     model: Value,
     #[serde(default)]
@@ -127,23 +129,43 @@ struct Call {
     tool_use_id: Value,
 }
 
-fn read_call() -> Result<Call> {
-    let mut bytes = Vec::new();
-    io::stdin()
-        .take((2 * LIMIT + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| INPUT)?;
-    if bytes.len() > 2 * LIMIT || bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+fn bounded_text(reader: impl Read, limit: usize) -> Option<String> {
+    let mut text = String::new();
+    reader
+        .take((limit + 1) as u64)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() <= limit).then_some(text)
+}
+
+// Call deserialization validates the envelope and rejects duplicate tool_input.
+// Walk only top-level fields using serde's offsets to retain the original object,
+// including numbers that would be rounded by conversion through Value.
+fn original_input(text: &str) -> Option<&str> {
+    let mut rest = text.trim_start().strip_prefix('{')?;
+    loop {
+        let mut keys = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let key = keys.next()?.ok()?;
+        rest = rest[keys.byte_offset()..]
+            .trim_start()
+            .strip_prefix(':')?
+            .trim_start();
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<IgnoredAny>();
+        values.next()?.ok()?;
+        let (value, tail) = rest.split_at(values.byte_offset());
+        if key == "tool_input" {
+            return value.starts_with('{').then_some(value);
+        }
+        rest = tail.trim_start().strip_prefix(',')?;
+    }
+}
+
+fn read_call(text: &str) -> Result<(Call, &str)> {
+    let call: Call = serde_json::from_str(text).map_err(|_| INPUT)?;
+    if call.hook_event_name != "PreToolUse" || call.tool_name.is_empty() {
         return Err(INPUT);
     }
-    let call: Call = serde_json::from_slice(&bytes).map_err(|_| INPUT)?;
-    if call.hook_event_name != "PreToolUse"
-        || call.tool_name.is_empty()
-        || !call.tool_input.get().starts_with('{')
-    {
-        return Err(INPUT);
-    }
-    Ok(call)
+    Ok((call, original_input(text).ok_or(INPUT)?))
 }
 
 fn action(host: &str, tool: &str) -> &'static str {
@@ -156,39 +178,11 @@ fn action(host: &str, tool: &str) -> &'static str {
     }
 }
 
-#[derive(Serialize)]
-struct Request<'a> {
-    subject: Value,
-    action: Value,
-    resource: Resource<'a>,
-    context: Value,
-}
-
-#[derive(Serialize)]
-struct Resource<'a> {
-    r#type: &'static str,
-    id: &'a str,
-    properties: Properties<'a>,
-}
-
-#[derive(Serialize)]
-struct Properties<'a> {
-    // Serialize directly to preserve even large numeric literals.
-    input: &'a RawValue,
-}
-
-fn request<'a>(host: &str, settings: &Settings, call: &'a Call) -> Request<'a> {
-    Request {
-        subject: json!({"type": "person", "id": settings.person}),
-        action: json!({"name": action(host, &call.tool_name)}),
-        resource: Resource {
-            r#type: "tool",
-            id: &call.tool_name,
-            properties: Properties {
-                input: &call.tool_input,
-            },
-        },
-        context: json!({
+fn request(host: &str, settings: &Settings, call: &Call, input: &str) -> Result<Vec<u8>> {
+    let fields = json!({
+        "subject": {"type": "person", "id": settings.person},
+        "action": {"name": action(host, &call.tool_name)},
+        "context": {
             "agent": {
                 "program": host,
                 "model": call.model.as_str().unwrap_or("unknown"),
@@ -200,14 +194,26 @@ fn request<'a>(host: &str, settings: &Settings, call: &'a Call) -> Request<'a> {
             },
             "cwd": call.cwd.as_str().unwrap_or(""),
             "call_id": call.tool_use_id.as_str().unwrap_or("")
-        }),
+        }
+    });
+    // Only the validated object is inserted verbatim. All strings go through serde.
+    let mut data = serde_json::to_vec(&fields).map_err(|_| INPUT)?;
+    if data.pop() != Some(b'}') {
+        return Err(INPUT);
     }
+    data.extend_from_slice(br#","resource":{"type":"tool","id":"#);
+    serde_json::to_writer(&mut data, &call.tool_name).map_err(|_| INPUT)?;
+    data.extend_from_slice(br#","properties":{"input":"#);
+    data.extend_from_slice(input.as_bytes());
+    data.extend_from_slice(b"}}}");
+    Ok(data)
 }
 
 fn evaluate(host: &str, file: Option<PathBuf>) -> Result<(&'static str, String)> {
     let settings = load_settings(host, file)?;
-    let call = read_call()?;
-    let data = serde_json::to_vec(&request(host, &settings, &call)).map_err(|_| INPUT)?;
+    let text = bounded_text(io::stdin(), 2 * LIMIT).ok_or(INPUT)?;
+    let (call, input) = read_call(&text)?;
+    let data = request(host, &settings, &call, input)?;
     let answer = ask(settings.socket, settings.path, data, settings.timeout)?;
     Ok(outcome(answer, settings.yes))
 }
@@ -263,7 +269,8 @@ fn exchange(socket: String, path: String, data: Vec<u8>) -> Result<Answer> {
     if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(BAD);
     }
-    serde_json::from_slice(&body).map_err(|_| BAD)
+    let text = std::str::from_utf8(&body).map_err(|_| BAD)?;
+    serde_json::from_str(text).map_err(|_| BAD)
 }
 
 fn line(reader: &mut impl BufRead, budget: &mut usize) -> Option<String> {
@@ -310,7 +317,11 @@ fn response(mut reader: impl BufRead) -> Option<Vec<u8>> {
             "content-length" if length.is_none() && value.bytes().all(|b| b.is_ascii_digit()) => {
                 length = Some(value.parse::<usize>().ok()?)
             }
-            "transfer-encoding" if !chunked && value.eq_ignore_ascii_case("chunked") => {
+            "transfer-encoding"
+                if status.starts_with("HTTP/1.1 ")
+                    && !chunked
+                    && value.eq_ignore_ascii_case("chunked") =>
+            {
                 chunked = true
             }
             "content-length" | "transfer-encoding" => return None,
@@ -334,38 +345,49 @@ fn response(mut reader: impl BufRead) -> Option<Vec<u8>> {
                 return None;
             }
         }
-        (true, None) => loop {
-            let size = line(&mut reader, &mut budget)?;
-            let digits = size.as_str();
-            if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return None;
-            }
-            let n = usize::from_str_radix(digits, 16).ok()?;
-            if n == 0 {
-                loop {
-                    let trailer = line(&mut reader, &mut budget)?;
-                    if trailer.is_empty() {
-                        break;
-                    }
-                    let (name, _) = parse_header(&trailer)?;
-                    if name.eq_ignore_ascii_case("content-length")
-                        || name.eq_ignore_ascii_case("transfer-encoding")
-                    {
-                        return None;
-                    }
+        (true, None) => {
+            // RFC 9112 chunk extensions: token names with optional token or
+            // quoted-string values. The line reader already excludes controls.
+            let token = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+";
+            let quoted = r#""(?:[^"\\]|\\.)*""#;
+            let extensions = regex::Regex::new(&format!(
+                r"^(?:[ \t]*;[ \t]*{token}(?:[ \t]*=[ \t]*(?:{token}|{quoted}))?)*$"
+            ))
+            .ok()?;
+            loop {
+                let size = line(&mut reader, &mut budget)?;
+                let end = size.bytes().take_while(u8::is_ascii_hexdigit).count();
+                let (digits, suffix) = size.split_at(end);
+                if !extensions.is_match(suffix) {
+                    return None;
                 }
-                break;
+                let n = usize::from_str_radix(digits, 16).ok()?;
+                if n == 0 {
+                    loop {
+                        let trailer = line(&mut reader, &mut budget)?;
+                        if trailer.is_empty() {
+                            break;
+                        }
+                        let (name, _) = parse_header(&trailer)?;
+                        if name.eq_ignore_ascii_case("content-length")
+                            || name.eq_ignore_ascii_case("transfer-encoding")
+                        {
+                            return None;
+                        }
+                    }
+                    break;
+                }
+                let start = body.len();
+                if n > LIMIT - start {
+                    return None;
+                }
+                body.resize(start + n, 0);
+                reader.read_exact(&mut body[start..]).ok()?;
+                if !line(&mut reader, &mut budget)?.is_empty() {
+                    return None;
+                }
             }
-            let start = body.len();
-            if n > LIMIT - start {
-                return None;
-            }
-            body.resize(start + n, 0);
-            reader.read_exact(&mut body[start..]).ok()?;
-            if !line(&mut reader, &mut budget)?.is_empty() {
-                return None;
-            }
-        },
+        }
     }
     Some(body)
 }
