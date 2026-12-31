@@ -388,7 +388,7 @@ rules:                     # first match wins, as everywhere else
   built-in rule, and `pause` and `disable` do not change it.
 - A file or question it cannot fully understand gets exit code 2, one line on stderr and no
   answer. That includes an unknown key, a misspelled condition, and a rule about a parameter
-  the call does not carry. A caller must treat anything but exit 0 as "no".
+  the call does not carry or carries as another type. A caller must treat anything but exit 0 as "no".
 - All answers in one reply come from the same bytes. Keep `version` and `sha256` with what
   you did, and you can always say which rules it was done under.
 - Conditions are the ones a call answers by itself: `param_eq`, `param_ne`,

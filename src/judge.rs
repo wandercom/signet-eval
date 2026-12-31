@@ -84,9 +84,15 @@ struct Answer {
     reason: Option<String>,
 }
 
+/// A parameter that a condition reads, and whether it compares it as a number.
+struct Field {
+    name: String,
+    number: bool,
+}
+
 /// Which parameters a condition reads, or what is wrong with it. Only conditions decided by
 /// the call itself are accepted: spending, credentials and past actions live in the vault.
-fn condition_fields(condition: &str) -> Result<Vec<String>, String> {
+fn condition_fields(condition: &str) -> Result<Vec<Field>, String> {
     let cond = condition.trim();
     if cond == "true" || cond == "false" {
         return Ok(vec![]);
@@ -96,13 +102,23 @@ fn condition_fields(condition: &str) -> Result<Vec<String>, String> {
             continue;
         };
         let (field, value) = field_and_value(name, args)?;
+        // `param_eq(a, 'x') || param_eq(b, 'y')` reads as one long text that never matches.
+        let quote = value.trim().chars().next().unwrap_or(' ');
+        if value.trim().matches(quote).count() != 2 {
+            return Err(format!(
+                "{name} needs one text in quotes, and nothing after it"
+            ));
+        }
         let Some(text) = policy::extract_quoted(value) else {
             return Err(format!("{name} needs its text in quotes"));
         };
         if name == "matches" {
             Regex::new(&text).map_err(|_| "matches has an invalid regex".to_string())?;
         }
-        return Ok(vec![field]);
+        return Ok(vec![Field {
+            name: field,
+            number: false,
+        }]);
     }
     for name in ["param_gt", "param_lt"] {
         let Some(args) = policy::strip_fn(cond, name) else {
@@ -112,7 +128,10 @@ fn condition_fields(condition: &str) -> Result<Vec<String>, String> {
         if !value.trim().parse::<f64>().is_ok_and(f64::is_finite) {
             return Err(format!("{name} needs a number"));
         }
-        return Ok(vec![field]);
+        return Ok(vec![Field {
+            name: field,
+            number: true,
+        }]);
     }
     if let Some(inner) = policy::strip_fn(cond, "not") {
         return condition_fields(inner);
@@ -146,11 +165,22 @@ fn field_and_value<'a>(name: &str, args: &'a str) -> Result<(String, &'a str), S
     Ok((field.to_string(), value))
 }
 
+/// The engine joins a reason and its alternative with a space, so close the reason first.
+fn sentence(reason: &str, more: bool) -> String {
+    let reason = reason.trim();
+    let dot = if more && !reason.ends_with(['.', '!', '?']) {
+        "."
+    } else {
+        ""
+    };
+    format!("{reason}{dot}")
+}
+
 struct Rules {
     source: Source,
     compiled: CompiledPolicy,
     /// Beside each compiled rule, the parameters its conditions read.
-    fields: Vec<Vec<String>>,
+    fields: Vec<Vec<Field>>,
 }
 
 fn read_rules(raw: &[u8]) -> Result<Rules, String> {
@@ -189,7 +219,7 @@ fn read_rules(raw: &[u8]) -> Result<Rules, String> {
             tool_pattern: rule.tool_pattern,
             conditions: rule.conditions,
             action: rule.action,
-            reason: Some(rule.reason),
+            reason: Some(sentence(&rule.reason, rule.alternative.is_some())),
             alternative: rule.alternative,
             locked: false,
             gate: None,
@@ -212,16 +242,26 @@ fn read_rules(raw: &[u8]) -> Result<Rules, String> {
 }
 
 fn answer(rules: &Rules, call: Call) -> Result<Answer, String> {
-    // A rule about a parameter the caller never sends would silently not apply. That is a
-    // misspelling or a caller too old for the rule, and either way not an allow.
+    // A rule about a parameter the caller never sends, or sends as another type, would
+    // silently not apply. That is a mistake or an old caller, and either way not an allow.
     for (rule, fields) in rules.compiled.rules.iter().zip(&rules.fields) {
         if !rule.tool_regex.is_match(&call.tool_name) {
             continue;
         }
-        if let Some(missing) = fields.iter().find(|f| !call.tool_input.contains_key(*f)) {
+        for field in fields {
+            let why = match call.tool_input.get(&field.name) {
+                None => "which this call does not say",
+                Some(value) if field.number && !value.is_number() => {
+                    "as a number, and this call says something else"
+                }
+                Some(value) if !field.number && !value.is_string() => {
+                    "as text, and this call says something else"
+                }
+                Some(_) => continue,
+            };
             return Err(format!(
-                "rule '{}' asks about '{missing}', which this call does not say",
-                rule.name
+                "rule '{}' asks about '{}', {why}",
+                rule.name, field.name
             ));
         }
     }
@@ -364,7 +404,7 @@ rules:
         let reply = ask(RULES, fast("acme/other", "ada", 20300131)).unwrap();
         assert_eq!(
             reply["answers"][0]["reason"],
-            "It costs more Instead: ask Ada"
+            "It costs more. Instead: ask Ada"
         );
     }
 
@@ -402,10 +442,23 @@ rules:
 
     #[test]
     fn a_condition_that_would_silently_never_match_is_refused() {
-        let call = serde_json::json!([{"tool_name": "job", "tool_input": {"project": "a"}}]);
+        let call =
+            serde_json::json!([{"tool_name": "job", "tool_input": {"project": "a", "size": 3}}]);
         for (condition, says) in [
             ("param_eqq(project, 'a')", "not one judge can decide"),
             ("param_eq(project, a)", "quotes"),
+            ("param_eq(project, ')", "quotes"),
+            ("param_eq(project, )", "quotes"),
+            (
+                "param_eq(project, 'b') || param_eq(project, 'a')",
+                "nothing after it",
+            ),
+            (
+                "not(param_eq(project, 'b')) || or(param_eq(project, 'a'))",
+                "nothing after it",
+            ),
+            ("param_gt(project, 1)", "as a number"),
+            ("param_eq(size, '3')", "as text"),
             ("param_eq(project)", "a parameter and a value"),
             ("param_eq('project', 'a')", "parameter name"),
             ("matches(project, '(')", "invalid regex"),
