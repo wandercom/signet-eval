@@ -1,6 +1,10 @@
 mod claude_install;
+#[cfg(unix)]
+mod decision;
 mod hook;
 mod integration;
+#[cfg(unix)]
+mod launch;
 mod policy;
 mod policy_signature;
 mod redaction;
@@ -23,7 +27,7 @@ use std::path::PathBuf;
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Option<Command>,
+    command: Option<Mode>,
 
     /// Path to system policy file
     #[arg(long, default_value = "~/.signet/policy.yaml")]
@@ -36,6 +40,43 @@ struct Cli {
     /// Hook protocol adapter: claude, codex, codex-permission, antigravity, opencode, cursor, or muse
     #[arg(long, default_value = "claude")]
     adapter: String,
+}
+
+#[derive(Subcommand)]
+enum Mode {
+    /// Ask the decision service (internal wrapper protocol)
+    Decide {
+        #[arg(long, value_parser = ["claude", "codex"])]
+        host: String,
+        #[arg(long)]
+        settings: Option<PathBuf>,
+    },
+    /// Start Claude Code inside a wall that stays shut until its guard works
+    Launch {
+        #[arg(long)]
+        config: PathBuf,
+        /// Arguments for Claude Code, after `--`
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Start check, run as a hook of the started host (internal)
+    #[command(hide = true)]
+    LaunchReady {
+        #[arg(long)]
+        settings: PathBuf,
+        #[arg(long)]
+        guard: String,
+    },
+    /// Inner side of the Linux wall (internal)
+    #[command(hide = true)]
+    LaunchInside {
+        #[arg(long)]
+        gate: PathBuf,
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    #[command(flatten)]
+    Existing(Command),
 }
 
 #[derive(Subcommand)]
@@ -198,6 +239,25 @@ disabled or paused here. Change the signed policy on the signing machine instead
 
 fn run() -> i32 {
     let cli = Cli::parse();
+    let command = match cli.command {
+        #[cfg(not(unix))]
+        Some(
+            Mode::Decide { .. }
+            | Mode::Launch { .. }
+            | Mode::LaunchReady { .. }
+            | Mode::LaunchInside { .. },
+        ) => return 1,
+        #[cfg(unix)]
+        Some(Mode::Decide { host, settings }) => return decision::run(host, settings),
+        #[cfg(unix)]
+        Some(Mode::Launch { config, args }) => return launch::run(&config, &args),
+        #[cfg(unix)]
+        Some(Mode::LaunchReady { settings, guard }) => return launch::ready(&settings, &guard),
+        #[cfg(unix)]
+        Some(Mode::LaunchInside { gate, command }) => return launch::inside(&gate, &command),
+        Some(Mode::Existing(command)) => Some(command),
+        None => None,
+    };
     let policy_path = expand_home(&cli.policy_path);
     let rules_path = expand_home(&cli.rules_path);
     let adapter = match hook::HookAdapter::parse(&cli.adapter) {
@@ -208,7 +268,7 @@ fn run() -> i32 {
         }
     };
 
-    match cli.command {
+    match command {
         Some(Command::Integration { action }) => {
             integration::run(action, &policy_path, &rules_path)
         }

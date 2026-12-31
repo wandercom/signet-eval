@@ -2,3 +2,7 @@
 
 # Generated Pact run state (absolute local paths; not needed to operate)
 .pact/state.json
+
+# Python bytecode written when the Python tests import their helpers
+__pycache__/
+*.pyc

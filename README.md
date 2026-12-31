@@ -710,3 +710,162 @@ Without OS controls, signet-eval is a speed bump, not a wall. With them, it's th
 ## License
 
 MIT
+
+## Decision-service hook for macOS and Linux
+
+**This hook is an extra check, not an enforcement boundary.** When it runs to
+completion, it blocks every tool call that lacks an explicit yes from the
+decision service. It cannot enforce a denial when the host skips the hook,
+times it out, or loses it before a decision arrives; in those cases the host
+decides, and the tool may run. Protected actions need a separate control that
+denies by default. This hook does not provide one. For Claude Code,
+[`signet-eval launch`](#start-claude-code-behind-the-decision-service) does.
+
+To ask a decision service about tool calls, register
+[signet-decide](hooks/signet-decide) for every PreToolUse event. The wrapper
+runs the separate `signet-eval decide` mode, which sends the full tool input
+and call metadata to a trusted local AuthZEN service over a Unix socket. It
+uses no local rules, vault or cache. When the hook completes, only HTTP 200
+with a single top-level boolean `decision` of `true` produces a yes; every
+other answer or failure the wrapper sees produces a block. On a yes, Codex
+receives silent success. Claude Code receives an explicit allow by default.
+Set `claude.on_yes` to `prompt` to keep Claude Code's own permission flow
+after a yes.
+
+Put the executable wrapper and binary on PATH, or use an absolute wrapper
+path and set `SIGNET_EVAL_BINARY` to the binary path. The wrapper requires system
+Perl. Adapt the [Claude Code](hooks/decision-claude-hooks.json) or
+[Codex](hooks/decision-codex-hooks.json) registration and the
+[example settings](examples/decision.json). Nothing installs itself.
+
+```text
+signet-decide --host claude --deadline 8 || exit 2
+signet-decide --host codex --deadline 8 || exit 2
+```
+
+Register the line for your host. Keep `|| exit 2` so that a wrapper the
+shell cannot start is reported to the host as a block. This only helps
+when the host runs the hook and waits for its result. To specify a settings file, add
+`--settings FILE` before `||`. The file must be at most 1 MiB.
+
+Prevent the agent from modifying or replacing the wrapper, binary, settings
+file and service socket. The rule engine's locked self-protection rules do
+not apply in this mode. Enforce protection through file ownership and
+permissions on these paths and their parent directories, or through the
+decision service itself.
+
+Settings come from the first specified location among `--settings`,
+`SIGNET_DECISION_SETTINGS` and `$HOME/.signet/decision.json`.
+Set `service.socket` to an absolute Unix socket path. The HTTP POST path
+`service.path` defaults to `/access/v1/evaluation`. Optional strings
+`person`, `instruction_source.kind` and `instruction_source.ref` default
+to `unknown`, `unknown` and an empty string respectively. Nonempty
+`SIGNET_DECISION_PERSON`, `SIGNET_DECISION_SOURCE_KIND` and
+`SIGNET_DECISION_SOURCE_REF` override them in that order.
+
+**Keep host timeout > wrapper deadline > service timeout.** Both example
+hosts use 12 seconds. The wrapper defaults to 8 seconds and accepts
+positive fractional or whole seconds up to 86400 (one day).
+The service gets one attempt with a positive integer
+`service.timeout_ms` (default 3000 milliseconds). Leave room for startup
+and cleanup. Codex can run the tool if its own timeout fires first.
+Codex skips hooks it has not been told to trust. If the wrapper itself
+is killed outright, the host decides what happens.
+
+On a block the wrapper exits 2 with empty stdout and one stderr line
+beginning with `signet-decide: block:`.
+
+| Code | Meaning |
+| --- | --- |
+| `decision-denied` | Service said no. Any reason is stripped of control characters and limited to 300 characters. |
+| `settings-unreadable` | Missing, unreadable or invalid settings |
+| `no-service-address` | No socket configured |
+| `input-unreadable` | Invalid PreToolUse object or input over 2 MiB |
+| `service-unreachable` | Socket connection failed |
+| `service-timeout` | Service deadline expired |
+| `service-bad-answer` | Invalid or incomplete HTTP or JSON answer, including bodies over 1 MiB |
+| `hook-missing` | Binary could not be started |
+| `hook-killed` | Binary terminated by a signal |
+| `hook-timeout` | Wrapper deadline expired. The wrapper kills the binary's process group. |
+| `hook-bad-output` | Nonzero exit or missing, malformed or oversized result |
+| `usage` | Invalid wrapper arguments |
+
+## Start Claude Code behind the decision service
+
+The hook above can't stop a call when Claude Code skips it, and a switch such as
+`--bare` or `--safe-mode`, a second `--settings`, or a line in a settings file is
+enough for that. `signet-eval launch` starts Claude Code in a sandbox that holds
+without the guard, and keeps its way out shut until a health check of the guard
+has passed. It shows that the guard works. It doesn't prove that Claude Code runs
+it for every tool:
+
+```text
+cd PROJECT
+signet-eval launch --config LAUNCH.json -- [arguments for Claude Code]
+```
+
+- **Start check.** The launcher tries the guard and its service before it starts
+  anything. It refuses the switches above, and a Claude Code older than 2.1.295,
+  which lets a tool run when its hook crashes. The way out then waits for a
+  report, which one of the hooks it gives Claude Code sends. On a report the
+  launcher tries the guard again itself. A switch or a setting that drops the
+  hooks also drops the report, unless something else inside sends one: the
+  launcher can't tell who did. No owner gets a question from these checks.
+- **While it runs.** The launcher tries to connect to the service before each new
+  connection out. It doesn't check the hook again, and doesn't cut a connection
+  that is already open. A guard that Claude Code runs and that crashes, hangs or
+  can't reach its service blocks the tool.
+- **Wall.** Claude Code and everything it starts have no network. One proxy, in
+  the launcher, reaches the hosts you name. They can write to the project, the
+  state folder and what you name, and can't read your home folder. They see the
+  service's socket and no other, so no login, keychain, Docker or SSH agent.
+  On Linux, sockets that are already in a folder it gets are covered up.
+- **Publishing** has to go through something outside the wall that asks the
+  service itself. Name its socket in `sockets`.
+
+Linux needs [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) and
+unprivileged user namespaces. macOS uses the system's `sandbox-exec`. Adapt the
+[example](examples/launch.json):
+
+| Key | Meaning |
+|---|---|
+| `program` | Claude Code's own program file |
+| `wrapper`, `decision_settings` | The guard, as in the section above |
+| `state` | A folder for Claude Code's settings and sessions, used in place of `~/.claude` |
+| `hosts` | `HOST` or `HOST:PORT`, exact names only. Whatever can be sent there can leave |
+| `sockets` | Unix sockets it may use besides the service's |
+| `read`, `write` | More files and folders. System programs are readable already |
+| `env` | Names of variables to pass on. All others are dropped |
+
+Paths are absolute. It refuses a setup where the agent could write to the guard,
+its settings or the launch file, or to your whole home folder. The exit status is
+Claude Code's own, 2 when it was not started, and 3 when the guard failed or never
+reported in. `SIGNET_DECISION_PERSON` and the two `SIGNET_DECISION_SOURCE_` variables are
+taken from the shell you launch from, and nothing inside can change them.
+
+What it doesn't cover:
+
+- Proof that the guard was asked. The wall and the host list hold on their own,
+  and neither authorizes a tool. Code that the settings in the project or the
+  state folder start, such as a tool server or a key helper, can send the report
+  itself. If the hooks were dropped as well, by a switch that the launcher doesn't
+  know, the model is reached and tools run without the guard, behind the wall. On
+  Linux the policy file kept the hooks on for every switch that was tried.
+- Writes before the check. Claude Code and that same code can change the project,
+  the state folder and what you made writable from the moment it starts.
+- Claude Code started in any other way. Nothing stops a person from running
+  `claude` directly.
+- What is sent to a host you named. The model's own host sees what the model
+  sees, and a program behind the wall can write to it too.
+- Files left in the project. A changed build script or Git hook runs with your
+  access when you run it outside.
+- On macOS, a second Claude Code started from inside may run without the guard,
+  because its policy place can't be filled for one process. The wall still holds
+  for it, and an administrator can install the policy for the whole machine. On
+  Linux it is guarded as well.
+- On macOS a background program can outlive the session. It stays behind the wall,
+  and the way out is gone.
+- On Linux, a socket that something outside puts in the project after the start.
+- An organization's served settings can take the place of the Linux policy. The
+  guard is then given as on macOS. This was not tested with a real organization.
+- Codex, which has the hook but not this launcher.

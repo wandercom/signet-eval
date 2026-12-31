@@ -42,6 +42,8 @@ jobs:
         run: |
           set -euo pipefail
           export SIGNET_EVAL_BINARY="${GITHUB_WORKSPACE}/target/release/signet-eval"
+          # A later step packages the tree and refuses untracked files.
+          export PYTHONDONTWRITEBYTECODE=1
           if [ ! -x "${SIGNET_EVAL_BINARY}" ]; then
             echo "Missing release binary: ${SIGNET_EVAL_BINARY}" >&2
             exit 1
@@ -54,6 +56,23 @@ jobs:
           python3 tests/test_pr15_behavior.py || status=1
           python3 tests/test_ensure_behavior.py || status=1
           python3 tests/test_mcp_behavior.py || status=1
+          SIGNET_DECIDE_WRAPPER="${GITHUB_WORKSPACE}/hooks/signet-decide" python3 -B tests/test_decision_hook.py || status=1
           exit "${status}"
+      - name: Sandbox for the launcher
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          # Ubuntu runners keep unprivileged programs from making namespaces.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Launcher with real Claude Code
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "${RUNNER_TEMP}/claude" @anthropic-ai/claude-code@2.1.358
+          export CLAUDE_BIN="${RUNNER_TEMP}/claude/node_modules/.bin/claude"
+          export SIGNET_EVAL_BINARY="${GITHUB_WORKSPACE}/target/release/signet-eval"
+          export SIGNET_DECIDE_WRAPPER="${GITHUB_WORKSPACE}/hooks/signet-decide"
+          python3 -B tests/test_launch.py
       - name: Verify packaged source and embedded adapter
         run: cargo +stable package --locked
