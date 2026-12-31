@@ -392,7 +392,10 @@ rules:                     # first match wins, as everywhere else
 - All answers in one reply come from the same bytes. Keep `version` and `sha256` with what
   you did, and you can always say which rules it was done under.
 - Conditions are the ones a call answers by itself: `param_eq`, `param_ne`,
-  `param_contains`, `matches`, `param_gt`, `param_lt`, `not` and `or`.
+  `param_contains`, `matches`, `param_gt`, `param_lt`, `not` and `or`. `judge` reads them
+  whole and evaluates every one, so a mistake in a part that would not have mattered still
+  shows. Text goes in either kind of quote, with no escapes. The hook's `parameters`, for the
+  whole call, is refused: name one parameter.
 
 The caller describes itself, so a rule is only as true as what it says.
 

@@ -2325,7 +2325,7 @@ pub fn sample_yaml() -> String {
 
 /// Split a string at the first occurrence of `separator` where parenthesis depth is 0.
 /// Returns `Some((left, right))` if found, `None` if the separator doesn't appear at depth 0.
-pub(crate) fn split_at_top_level<'a>(s: &'a str, separator: &str) -> Option<(&'a str, &'a str)> {
+fn split_at_top_level<'a>(s: &'a str, separator: &str) -> Option<(&'a str, &'a str)> {
     let sep_len = separator.len();
     if sep_len == 0 || s.len() < sep_len {
         return None;
@@ -2345,7 +2345,7 @@ pub(crate) fn split_at_top_level<'a>(s: &'a str, separator: &str) -> Option<(&'a
     None
 }
 
-pub(crate) fn strip_fn<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+fn strip_fn<'a>(s: &'a str, name: &str) -> Option<&'a str> {
     let s = s.trim();
     if s.starts_with(name) {
         let rest = s[name.len()..].trim();
@@ -2356,7 +2356,7 @@ pub(crate) fn strip_fn<'a>(s: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-pub(crate) fn extract_quoted(s: &str) -> Option<String> {
+fn extract_quoted(s: &str) -> Option<String> {
     let s = s.trim();
     if (s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"')) {
         Some(s[1..s.len() - 1].to_string())

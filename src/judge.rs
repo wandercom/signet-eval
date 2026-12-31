@@ -3,8 +3,9 @@
 //! The hook reads a machine's own policy and has to keep working when part of it is missing,
 //! so it falls back to defaults that can allow. A program that asks before it acts needs the
 //! opposite: an answer that rests on one exact file, or no answer. So this mode reads no
-//! vault, no `~/.signet` policy and no disable switch, it adds no built-in rule, and
-//! anything it cannot read or fully understand is an error, never an allow.
+//! vault, no `~/.signet` policy and no disable switch, it adds no built-in rule, it reads and
+//! evaluates conditions itself, and anything it cannot read, fully understand or evaluate is
+//! an error, never an allow.
 //!
 //! In:  `{"calls": [{"tool_name": "job.start", "tool_input": {"project": "alpha"}}]}`
 //! Out: `{"schema": "signet-judge/1", "rules": {"version": 3, "sha256": "..."},
@@ -20,7 +21,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 
-use crate::policy::{self, CompiledPolicy, Decision, PolicyConfig, PolicyRule, ToolCall};
+use crate::policy::Decision;
 
 const SCHEMA: &str = "signet-judge/1";
 const MAX_INPUT: u64 = 1024 * 1024;
@@ -59,8 +60,10 @@ struct Request {
 #[serde(deny_unknown_fields)]
 struct Call {
     tool_name: String,
-    tool_input: serde_json::Map<String, serde_json::Value>,
+    tool_input: Parameters,
 }
+
+type Parameters = serde_json::Map<String, serde_json::Value>;
 
 #[derive(Serialize)]
 struct Reply {
@@ -84,103 +87,257 @@ struct Answer {
     reason: Option<String>,
 }
 
-/// A parameter that a condition reads, and whether it compares it as a number.
-struct Field {
-    name: String,
-    number: bool,
+/// A condition, read once and in full. The hook reads its conditions as text on every call and
+/// lets one it cannot follow fall away; here a condition is one of these, or the file is refused.
+#[derive(Debug)]
+enum Condition {
+    Literal(bool),
+    Text { field: String, test: TextTest },
+    Number { field: String, test: NumberTest },
+    Not(Box<Condition>),
+    Or(Vec<Condition>),
 }
 
-/// Which parameters a condition reads, or what is wrong with it. Only conditions decided by
-/// the call itself are accepted: spending, credentials and past actions live in the vault.
-fn condition_fields(condition: &str) -> Result<Vec<Field>, String> {
-    let cond = condition.trim();
-    if cond == "true" || cond == "false" {
-        return Ok(vec![]);
+#[derive(Debug)]
+enum TextTest {
+    Eq(String),
+    Ne(String),
+    Contains(String),
+    Matches(Regex),
+}
+
+#[derive(Debug)]
+enum NumberTest {
+    Gt(f64),
+    Lt(f64),
+}
+
+impl Condition {
+    fn parse(source: &str) -> Result<Self, String> {
+        let mut parser = Parser { rest: source };
+        let condition = parser.condition(0)?;
+        parser.space();
+        if parser.rest.is_empty() {
+            Ok(condition)
+        } else {
+            Err(format!(
+                "condition `{source}` says more after its end; put alternatives inside or(...)"
+            ))
+        }
     }
-    for name in ["param_eq", "param_ne", "param_contains", "matches"] {
-        let Some(args) = policy::strip_fn(cond, name) else {
-            continue;
-        };
-        let (field, value) = field_and_value(name, args)?;
-        // `param_eq(a, 'x') || param_eq(b, 'y')` reads as one long text that never matches.
-        let quote = value.trim().chars().next().unwrap_or(' ');
-        if value.trim().matches(quote).count() != 2 {
+
+    /// Whether it holds. Every part is evaluated, never cut short, so what is wrong with one
+    /// part shows whatever the others say.
+    fn holds(&self, input: &Parameters) -> Result<bool, String> {
+        match self {
+            Self::Literal(value) => Ok(*value),
+            Self::Text { field, test } => {
+                let value = known(input, field)?.as_str().ok_or_else(|| {
+                    format!("asks about '{field}' as text, and this call says something else")
+                })?;
+                Ok(match test {
+                    TextTest::Eq(text) => value == text,
+                    TextTest::Ne(text) => value != text,
+                    TextTest::Contains(text) => value.contains(text.as_str()),
+                    TextTest::Matches(regex) => regex.is_match(value),
+                })
+            }
+            Self::Number { field, test } => {
+                let value = known(input, field)?.as_f64().ok_or_else(|| {
+                    format!("asks about '{field}' as a number, and this call says something else")
+                })?;
+                Ok(match test {
+                    NumberTest::Gt(limit) => value > *limit,
+                    NumberTest::Lt(limit) => value < *limit,
+                })
+            }
+            Self::Not(inner) => inner.holds(input).map(|held| !held),
+            Self::Or(parts) => parts
+                .iter()
+                .try_fold(false, |any, part| Ok(part.holds(input)? || any)),
+        }
+    }
+}
+
+/// A rule about a parameter the caller never sends would silently not apply. That is a
+/// mistake or an old caller, and either way not an allow.
+fn known<'a>(input: &'a Parameters, field: &str) -> Result<&'a serde_json::Value, String> {
+    input
+        .get(field)
+        .ok_or_else(|| format!("asks about '{field}', which this call does not say"))
+}
+
+const DEEPEST: usize = 32;
+
+struct Parser<'a> {
+    rest: &'a str,
+}
+
+impl Parser<'_> {
+    fn space(&mut self) {
+        self.rest = self.rest.trim_start();
+    }
+
+    fn take(&mut self, token: &str) -> bool {
+        self.space();
+        let found = self.rest.strip_prefix(token);
+        self.rest = found.unwrap_or(self.rest);
+        found.is_some()
+    }
+
+    fn word(&mut self) -> String {
+        self.space();
+        let end = self
+            .rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(self.rest.len());
+        let (word, rest) = self.rest.split_at(end);
+        self.rest = rest;
+        word.to_string()
+    }
+
+    fn condition(&mut self, depth: usize) -> Result<Condition, String> {
+        if depth > DEEPEST {
+            return Err("a condition is nested too deeply".into());
+        }
+        let name = self.word();
+        if matches!(name.as_str(), "true" | "false") {
+            return Ok(Condition::Literal(name == "true"));
+        }
+        let kind = name.as_str();
+        if !matches!(
+            kind,
+            "param_eq"
+                | "param_ne"
+                | "param_contains"
+                | "matches"
+                | "param_gt"
+                | "param_lt"
+                | "not"
+                | "or"
+        ) || !self.take("(")
+        {
             return Err(format!(
-                "{name} needs one text in quotes, and nothing after it"
+                "`{name}{}` is not one judge can decide from the call; use param_eq, param_ne, \
+                 param_contains, matches, param_gt, param_lt, not or or, each with (...)",
+                self.rest
             ));
         }
-        let Some(text) = policy::extract_quoted(value) else {
-            return Err(format!("{name} needs its text in quotes"));
+        let condition = match kind {
+            "not" => Condition::Not(Box::new(self.condition(depth + 1)?)),
+            "or" => {
+                let mut parts = vec![self.condition(depth + 1)?];
+                while self.take("||") || self.take(",") {
+                    parts.push(self.condition(depth + 1)?);
+                }
+                Condition::Or(parts)
+            }
+            _ => {
+                let field = self.field(kind)?;
+                match kind {
+                    "param_gt" | "param_lt" => {
+                        let limit = self.number(kind)?;
+                        let test = if kind == "param_gt" {
+                            NumberTest::Gt(limit)
+                        } else {
+                            NumberTest::Lt(limit)
+                        };
+                        Condition::Number { field, test }
+                    }
+                    _ => {
+                        let text = self.text(kind)?;
+                        let test = match kind {
+                            "param_eq" => TextTest::Eq(text),
+                            "param_ne" => TextTest::Ne(text),
+                            "param_contains" => TextTest::Contains(text),
+                            _ => TextTest::Matches(
+                                Regex::new(&text)
+                                    .map_err(|_| "matches has an invalid regex".to_string())?,
+                            ),
+                        };
+                        Condition::Text { field, test }
+                    }
+                }
+            }
         };
-        if name == "matches" {
-            Regex::new(&text).map_err(|_| "matches has an invalid regex".to_string())?;
+        if self.take(")") {
+            Ok(condition)
+        } else {
+            Err(format!("{kind} needs a closing bracket after its value"))
         }
-        return Ok(vec![Field {
-            name: field,
-            number: false,
-        }]);
     }
-    for name in ["param_gt", "param_lt"] {
-        let Some(args) = policy::strip_fn(cond, name) else {
-            continue;
+
+    fn field(&mut self, kind: &str) -> Result<String, String> {
+        let field = self.word();
+        if field.is_empty() {
+            return Err(format!("{kind} needs a parameter name before the comma"));
+        }
+        // The hook reads this one name as the whole call. Here every name is one parameter, so
+        // rather than give the word a second meaning, it has none.
+        if field == "parameters" {
+            return Err(format!(
+                "{kind} asks about 'parameters', which judge does not read; name one parameter"
+            ));
+        }
+        if self.take(",") {
+            Ok(field)
+        } else {
+            Err(format!("{kind} needs a parameter and a value"))
+        }
+    }
+
+    /// The text between one kind of quote, taken as it stands: there is no escape, so a text
+    /// that holds one kind of quote goes in the other.
+    fn text(&mut self, kind: &str) -> Result<String, String> {
+        self.space();
+        let quoted = self
+            .rest
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '\'' | '"'))
+            .and_then(|quote| self.rest[1..].split_once(quote));
+        let Some((text, rest)) = quoted else {
+            return Err(format!("{kind} needs its text in quotes"));
         };
-        let (field, value) = field_and_value(name, args)?;
-        if !value.trim().parse::<f64>().is_ok_and(f64::is_finite) {
-            return Err(format!("{name} needs a number"));
-        }
-        return Ok(vec![Field {
-            name: field,
-            number: true,
-        }]);
+        self.rest = rest;
+        Ok(text.to_string())
     }
-    if let Some(inner) = policy::strip_fn(cond, "not") {
-        return condition_fields(inner);
+
+    fn number(&mut self, kind: &str) -> Result<f64, String> {
+        self.space();
+        let end = self.rest.find([')', ',', ' ']).unwrap_or(self.rest.len());
+        let (number, rest) = self.rest.split_at(end);
+        self.rest = rest;
+        number
+            .parse()
+            .ok()
+            .filter(|limit: &f64| limit.is_finite())
+            .ok_or_else(|| format!("{kind} needs a number"))
     }
-    if let Some(args) = policy::strip_fn(cond, "or") {
-        // The same split as `evaluate_condition`, so what is checked is what is evaluated.
-        let separator = if args.contains(" || ") { " || " } else { ", " };
-        let mut fields = vec![];
-        let mut remaining = args;
-        while let Some((left, right)) = policy::split_at_top_level(remaining, separator) {
-            fields.extend(condition_fields(left)?);
-            remaining = right;
-        }
-        fields.extend(condition_fields(remaining)?);
-        return Ok(fields);
-    }
-    Err(format!(
-        "condition `{cond}` is not one judge can decide from the call; use param_eq, param_ne, \
-         param_contains, matches, param_gt, param_lt, not or or"
-    ))
 }
 
-fn field_and_value<'a>(name: &str, args: &'a str) -> Result<(String, &'a str), String> {
-    let (field, value) = args
-        .split_once(',')
-        .ok_or_else(|| format!("{name} needs a parameter and a value"))?;
-    let field = field.trim();
-    if field.is_empty() || !field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err(format!("{name} needs a parameter name before the comma"));
-    }
-    Ok((field.to_string(), value))
-}
-
-/// The engine joins a reason and its alternative with a space, so close the reason first.
-fn sentence(reason: &str, more: bool) -> String {
-    let reason = reason.trim();
-    let dot = if more && !reason.ends_with(['.', '!', '?']) {
-        "."
-    } else {
-        ""
-    };
-    format!("{reason}{dot}")
+struct JudgedRule {
+    name: String,
+    tool: Regex,
+    conditions: Vec<Condition>,
+    action: Decision,
+    reason: String,
 }
 
 struct Rules {
     source: Source,
-    compiled: CompiledPolicy,
-    /// Beside each compiled rule, the parameters its conditions read.
-    fields: Vec<Vec<Field>>,
+    default_action: Decision,
+    rules: Vec<JudgedRule>,
+}
+
+/// The reason, and the way on when the rule names one.
+fn explain(reason: &str, alternative: Option<&str>) -> String {
+    let reason = reason.trim();
+    match alternative {
+        None => reason.to_string(),
+        Some(way) if reason.ends_with(['.', '!', '?']) => format!("{reason} Instead: {way}"),
+        Some(way) => format!("{reason}. Instead: {way}"),
+    }
 }
 
 fn read_rules(raw: &[u8]) -> Result<Rules, String> {
@@ -191,7 +348,6 @@ fn read_rules(raw: &[u8]) -> Result<Rules, String> {
         return Err("default_action must be ALLOW, DENY or ASK".into());
     }
     let mut names = HashSet::new();
-    let mut fields = vec![];
     let mut rules = vec![];
     for rule in file.rules {
         let wrong = |why: String| format!("rule '{}': {why}", rule.name);
@@ -207,24 +363,19 @@ fn read_rules(raw: &[u8]) -> Result<Rules, String> {
         if rule.reason.trim().is_empty() {
             return Err(wrong("reason is empty".into()));
         }
-        Regex::new(&rule.tool_pattern)
+        let tool = Regex::new(&rule.tool_pattern)
             .map_err(|_| wrong("tool_pattern is an invalid regex".into()))?;
-        let mut read = vec![];
-        for condition in &rule.conditions {
-            read.extend(condition_fields(condition).map_err(wrong)?);
-        }
-        fields.push(read);
-        rules.push(PolicyRule {
-            name: rule.name,
-            tool_pattern: rule.tool_pattern,
-            conditions: rule.conditions,
+        let conditions = rule
+            .conditions
+            .iter()
+            .map(|condition| Condition::parse(condition).map_err(wrong))
+            .collect::<Result<_, _>>()?;
+        rules.push(JudgedRule {
+            tool,
+            conditions,
             action: rule.action,
-            reason: Some(sentence(&rule.reason, rule.alternative.is_some())),
-            alternative: rule.alternative,
-            locked: false,
-            gate: None,
-            ensure: None,
-            inject: None,
+            reason: explain(&rule.reason, rule.alternative.as_deref()),
+            name: rule.name,
         });
     }
     Ok(Rules {
@@ -232,49 +383,36 @@ fn read_rules(raw: &[u8]) -> Result<Rules, String> {
             version: file.version,
             sha256: format!("{:x}", Sha256::digest(raw)),
         },
-        compiled: CompiledPolicy::from_config(&PolicyConfig {
-            version: file.version,
-            rules,
-            default_action: file.default_action,
-        }),
-        fields,
+        default_action: file.default_action,
+        rules,
     })
 }
 
+/// The first rule that applies settles it. All of them are evaluated first, so a rule that
+/// cannot be answered for this call is an error even where an earlier one would have won.
 fn answer(rules: &Rules, call: Call) -> Result<Answer, String> {
-    // A rule about a parameter the caller never sends, or sends as another type, would
-    // silently not apply. That is a mistake or an old caller, and either way not an allow.
-    for (rule, fields) in rules.compiled.rules.iter().zip(&rules.fields) {
-        if !rule.tool_regex.is_match(&call.tool_name) {
+    let mut settled = None;
+    for rule in &rules.rules {
+        if !rule.tool.is_match(&call.tool_name) {
             continue;
         }
-        for field in fields {
-            let why = match call.tool_input.get(&field.name) {
-                None => "which this call does not say",
-                Some(value) if field.number && !value.is_number() => {
-                    "as a number, and this call says something else"
-                }
-                Some(value) if !field.number && !value.is_string() => {
-                    "as text, and this call says something else"
-                }
-                Some(_) => continue,
-            };
-            return Err(format!(
-                "rule '{}' asks about '{}', {why}",
-                rule.name, field.name
-            ));
+        let mut applies = true;
+        for condition in &rule.conditions {
+            applies &= condition
+                .holds(&call.tool_input)
+                .map_err(|why| format!("rule '{}' {why}", rule.name))?;
+        }
+        if applies && settled.is_none() {
+            settled = Some(rule);
         }
     }
-    let call = ToolCall {
-        tool_name: call.tool_name,
-        parameters: serde_json::Value::Object(call.tool_input),
-    };
-    let result = policy::evaluate(&call, &rules.compiled, None);
     Ok(Answer {
         tool_name: call.tool_name,
-        decision: result.decision.as_lowercase(),
-        rule: result.matched_rule,
-        reason: result.reason,
+        decision: settled
+            .map_or(rules.default_action, |rule| rule.action)
+            .as_lowercase(),
+        rule: settled.map(|rule| rule.name.clone()),
+        reason: settled.map(|rule| rule.reason.clone()),
     })
 }
 
@@ -449,17 +587,26 @@ rules:
             ("param_eq(project, a)", "quotes"),
             ("param_eq(project, ')", "quotes"),
             ("param_eq(project, )", "quotes"),
+            ("param_eq(project, 'é)", "quotes"),
+            ("param_eq(project, 'b' 'a')", "closing bracket"),
+            ("param_eq(project, 'b'", "closing bracket"),
             (
                 "param_eq(project, 'b') || param_eq(project, 'a')",
-                "nothing after it",
+                "after its end",
             ),
             (
                 "not(param_eq(project, 'b')) || or(param_eq(project, 'a'))",
-                "nothing after it",
+                "after its end",
             ),
             ("param_gt(project, 1)", "as a number"),
             ("param_eq(size, '3')", "as text"),
             ("param_eq(project)", "a parameter and a value"),
+            ("param_gt(size, 1, 2)", "closing bracket"),
+            ("matches(parameters, 'a')", "name one parameter"),
+            ("param_eq(parameters, 'a')", "name one parameter"),
+            ("or()", "not one judge can decide"),
+            ("not", "not one judge can decide"),
+            ("", "not one judge can decide"),
             ("param_eq('project', 'a')", "parameter name"),
             ("matches(project, '(')", "invalid regex"),
             ("param_gt(project, many)", "number"),
@@ -479,6 +626,63 @@ rules:
             );
             let error = ask(&rules, call.clone()).unwrap_err();
             assert!(error.contains(says), "{condition}\n{error}");
+        }
+    }
+
+    #[test]
+    fn conditions_mean_what_they_say_whatever_their_text_holds() {
+        let input = serde_json::json!({"name": "a) || (b, 'é", "size": 3, "kind": "x"});
+        let input = input.as_object().unwrap();
+        for (condition, holds) in [
+            (r#"param_eq(name, "a) || (b, 'é")"#, true),
+            (r#"param_ne(name, "a) || (b, 'é")"#, false),
+            ("param_contains(name, ') || (')", true),
+            ("param_contains(name, 'è')", false),
+            ("matches(name, '^a\\) .*é$')", true),
+            (
+                "or(param_eq(kind, ') || true') || param_eq(kind, 'x'))",
+                true,
+            ),
+            (
+                "or(param_eq(kind, 'é, x'), param_eq(kind, 'y, true'))",
+                false,
+            ),
+            (
+                "not(or(param_eq(kind, 'y') || not(param_gt(size, 2.5))))",
+                true,
+            ),
+            (
+                "or(not(or(param_eq(kind, 'x'), false)), param_lt(size, 3))",
+                false,
+            ),
+            (" param_eq ( kind , 'x' ) ", true),
+        ] {
+            let parsed = Condition::parse(condition).unwrap();
+            assert_eq!(parsed.holds(input), Ok(holds), "{condition}");
+        }
+        let deep = format!("{}true{}", "not(".repeat(99), ")".repeat(99));
+        assert!(Condition::parse(&deep).unwrap_err().contains("too deeply"));
+    }
+
+    #[test]
+    fn a_part_that_cannot_be_evaluated_is_an_error_even_where_it_would_not_matter() {
+        let call = serde_json::json!([{"tool_name": "job", "tool_input": {"kind": "x"}}]);
+        for conditions in [
+            // After a part that already holds, after one that does not, and in a later rule.
+            r#"["or(param_eq(kind, 'x') || param_eq(size, 'y'))"]"#,
+            r#"["param_eq(kind, 'z')", "param_gt(size, 1)"]"#,
+            r#"[]
+    action: ALLOW
+    reason: yes, always
+  - name: later
+    tool_pattern: job
+    conditions: ["param_gt(kind, 1)"]"#,
+        ] {
+            let rules = format!(
+                "version: 1\ndefault_action: ALLOW\nrules:\n  - name: r\n    tool_pattern: job\n    conditions: {conditions}\n    action: ALLOW\n    reason: fine\n"
+            );
+            let error = ask(&rules, call.clone()).unwrap_err();
+            assert!(error.contains("asks about"), "{conditions}\n{error}");
         }
     }
 
