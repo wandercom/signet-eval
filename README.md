@@ -402,6 +402,49 @@ On a host that reports no model, this rule denies every matching call.
 Command matching stays substring-based, so an agent determined to reach the
 same binary through an interpreter or wrapper script can still evade it.
 
+## Judging what a program is about to do
+
+A program can ask the same engine before it acts, about anything it can describe:
+
+```bash
+echo '{"calls": [{"tool_name": "job.start", "tool_input": {"project": "acme/web", "machine": "mini"}}]}' \
+  | signet-eval judge --rules jobs.yaml
+```
+
+```json
+{"schema":"signet-judge/1","rules":{"version":3,"sha256":"6f1c..."},
+ "answers":[{"tool_name":"job.start","decision":"deny","rule":"mini_is_resting","reason":"..."}]}
+```
+
+```yaml
+version: 3                 # yours: raise it with each change
+default_action: ALLOW      # required
+rules:                     # first match wins, as everywhere else
+  - name: mini_is_resting
+    tool_pattern: '^job\.start$'
+    conditions: ["param_eq(machine, 'mini')"]
+    action: DENY           # ALLOW, DENY or ASK
+    reason: The mini is off for repairs
+    alternative: use another machine
+```
+
+`judge` is stricter than the hook, because a caller that asks first can wait for a good answer:
+
+- It rests on the named file alone. It reads no vault and nothing in `~/.signet`, adds no
+  built-in rule, and `pause` and `disable` do not change it.
+- A file or question it cannot fully understand gets exit code 2, one line on stderr and no
+  answer. That includes an unknown key, a misspelled condition, and a rule about a parameter
+  the call does not carry or carries as another type. A caller must treat anything but exit 0 as "no".
+- All answers in one reply come from the same bytes. Keep `version` and `sha256` with what
+  you did, and you can always say which rules it was done under.
+- Conditions are the ones a call answers by itself: `param_eq`, `param_ne`,
+  `param_contains`, `matches`, `param_gt`, `param_lt`, `not` and `or`. `judge` reads them
+  whole and evaluates every one, so a mistake in a part that would not have mattered still
+  shows. Text goes in either kind of quote, with no escapes. The hook's `parameters`, for the
+  whole call, is refused: name one parameter.
+
+The caller describes itself, so a rule is only as true as what it says.
+
 ## Secret masking
 
 Optional. Create `~/.signet/secret_mask.yaml` (or `$SIGNET_DIR/secret_mask.yaml`)
@@ -580,6 +623,7 @@ claude mcp add --scope user --transport stdio signet-proxy -- signet-eval proxy
 | `signet-eval rules` | Show current policy rules (locked rules tagged) |
 | `signet-eval validate` | Check policy for errors |
 | `signet-eval test '<json>'` | Test a tool call against policy |
+| `signet-eval judge --rules <file>` | Answer a program's questions from one rules file, or refuse to answer |
 | `signet-eval setup` | Create encrypted vault |
 | `signet-eval unlock` | Refresh vault session |
 | `signet-eval status` | Vault status and spending |

@@ -3,6 +3,7 @@ mod claude_install;
 mod decision;
 mod hook;
 mod integration;
+mod judge;
 #[cfg(unix)]
 mod launch;
 mod policy;
@@ -44,6 +45,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Mode {
+    /// Answer questions on stdin from one rules file, and nothing else on this machine
+    Judge {
+        /// The rules file every answer rests on
+        #[arg(long)]
+        rules: PathBuf,
+    },
     /// Ask the decision service (internal wrapper protocol)
     Decide {
         #[arg(long, value_parser = ["claude", "codex"])]
@@ -240,6 +247,7 @@ disabled or paused here. Change the signed policy on the signing machine instead
 fn run() -> i32 {
     let cli = Cli::parse();
     let command = match cli.command {
+        Some(Mode::Judge { rules }) => return judge::run(&rules),
         #[cfg(not(unix))]
         Some(
             Mode::Decide { .. }

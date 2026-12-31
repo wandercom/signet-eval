@@ -314,3 +314,54 @@ fn test_status_no_vault() {
             || combined.contains("Vault")
     );
 }
+
+/// `judge` rests on its rules file alone: neither a disabled machine nor a machine's own
+/// policy changes an answer, and a missing file is no answer.
+#[test]
+fn test_judge_ignores_the_machines_own_policy_and_disable_switch() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("rules.yaml"),
+        "- {name: mine, tool_pattern: '.*', action: ALLOW, reason: mine}\n",
+    )
+    .unwrap();
+    let rules = home.path().join("jobs.yaml");
+    std::fs::write(
+        &rules,
+        "version: 2\ndefault_action: ALLOW\nrules:\n  - {name: off, tool_pattern: '^job\\.fast$', action: DENY, reason: It costs more}\n",
+    )
+    .unwrap();
+    let run = |args: &[&str], input: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_signet-eval"))
+            .args(args)
+            .env("HOME", home.path())
+            .env("SIGNET_DIR", &state)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A judge without a rules file answers before it reads its question.
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        child.wait_with_output().unwrap()
+    };
+    let question = r#"{"calls": [{"tool_name": "job.fast", "tool_input": {}}]}"#;
+    assert!(run(&["disable"], "").status.success());
+
+    let output = run(&["judge", "--rules", rules.to_str().unwrap()], question);
+    assert_eq!(output.status.code(), Some(0));
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["answers"][0]["decision"], "deny");
+    assert_eq!(reply["answers"][0]["rule"], "off");
+    assert_eq!(reply["rules"]["version"], 2);
+
+    let output = run(&["judge", "--rules", "/nonexistent/jobs.yaml"], question);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).starts_with("signet-eval judge: "));
+}

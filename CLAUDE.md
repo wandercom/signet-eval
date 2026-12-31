@@ -24,6 +24,7 @@ signet-eval validate           # check policy
 signet-eval validate --fix     # auto-fix clampable issues
 signet-eval validate --fix --dry-run  # preview fixes
 signet-eval test '<json>'      # test a tool call
+signet-eval judge --rules <f>  # answer a program's questions from one rules file (stdin JSON)
 signet-eval setup              # create vault
 signet-eval unlock             # refresh session
 signet-eval status             # vault info + enforcement state
@@ -49,6 +50,7 @@ src/
   integration.rs   — versioned Kindex task admission, receipt ledger, read-only capability report
   claude_install.rs — explicit embedded-adapter installation; exact retirement, backups, no enforcement enablement
   decision.rs      — `decide`: asks an AuthZEN service about one tool call; no local rules
+  judge.rs         — `judge`: strict answers from one rules file; no vault, no ~/.signet, no fallback
   launch.rs        — `launch`: starts Claude Code in a sandbox whose only way out opens once the guard has run
   redaction.rs     — pure sanitizer shared by diagnostic persistence and optional host projections
   mcp_server.rs    — MCP management server (17 tools, rmcp), locked-rule guards, auto-sign
