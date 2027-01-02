@@ -2125,7 +2125,8 @@ pub fn self_protection_rules() -> Vec<PolicyRule> {
                 // Factory lanes name their own Kindex server `lane-kindex` (Cursor, Antigravity),
                 // and Cursor reports MCP calls through Claude-compatible hooks as `MCP:<tool>`
                 // with no server name, so only Kindex's distinctive tag tools count there.
-                "or(not(has_current_session()), not(has_recent_action('mcp__kindex__tag_start|mcp__kindex__tag_resume|mcp__kindex__search|mcp__kindex__context|mcp__kindex__ask|mcp__lane-kindex__tag_start|mcp__lane-kindex__tag_resume|mcp__lane-kindex__search|mcp__lane-kindex__context|mcp__lane-kindex__ask|MCP:tag_start|MCP:tag_resume', 200)))".into(),
+                // Codex turns the hyphen into an underscore: `mcp__lane_kindex__<tool>`.
+                "or(not(has_current_session()), not(has_recent_action('mcp__kindex__tag_start|mcp__kindex__tag_resume|mcp__kindex__search|mcp__kindex__context|mcp__kindex__ask|mcp__lane-kindex__tag_start|mcp__lane-kindex__tag_resume|mcp__lane-kindex__search|mcp__lane-kindex__context|mcp__lane-kindex__ask|mcp__lane_kindex__tag_start|mcp__lane_kindex__tag_resume|mcp__lane_kindex__search|mcp__lane_kindex__context|mcp__lane_kindex__ask|MCP:tag_start|MCP:tag_resume', 200)))".into(),
             ],
             action: Decision::Deny,
             locked: true,
@@ -5043,6 +5044,9 @@ rules:
             ("MCP:tag_resume", true),
             ("mcp__lane-kindex__tag_start", true),
             ("mcp__lane-kindex__search", true),
+            // Codex reports the same server with an underscore.
+            ("mcp__lane_kindex__tag_start", true),
+            ("mcp__lane_kindex__search", true),
             ("MCP:search", false),
             ("mcp__other__tag_start", false),
         ] {
