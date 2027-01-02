@@ -1002,6 +1002,10 @@ fn handle_condition_help() -> String {
   has_credential('name')               — credential exists in vault
   spend_gt('category', limit)          — session spend > limit
   spend_plus_amount_gt('cat', field, limit) — session spend + param > limit
+  has_recent_action('a|b', N)          — one of the last N allowed actions names a or b
+                                         in its tool name or parameters (substring)
+  has_recent_tool('a|b', N)            — one of the last N allowed actions in this session
+                                         has a tool name exactly equal to a or b
   not(condition)                       — negate any condition
   or(cond1 || cond2)                   — either condition is true
   true / false                         — literal boolean

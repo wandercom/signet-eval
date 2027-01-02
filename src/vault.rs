@@ -656,6 +656,45 @@ impl Vault {
         count > 0
     }
 
+    /// True when one of the last N allowed actions in this session has a tool
+    /// name exactly equal (case-sensitive, whole name) to one of the
+    /// pipe-delimited names. Parameters are never searched. Fails closed.
+    pub fn has_recent_allowed_tool(&self, names: &str, within: u32) -> bool {
+        let session_id = current_session_id();
+        self.has_recent_allowed_tool_for_session(names, within, session_id.as_deref())
+    }
+
+    fn has_recent_allowed_tool_for_session(
+        &self,
+        names: &str,
+        within: u32,
+        session_id: Option<&str>,
+    ) -> bool {
+        let wanted: Vec<&str> = names
+            .split('|')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if wanted.is_empty() {
+            return false;
+        }
+        let conn = match Connection::open(&self.db_path) {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let sql = "SELECT tool FROM ledger WHERE decision = 'allow' AND session_id IS ?2 ORDER BY id DESC LIMIT ?1";
+        let mut stmt = match conn.prepare(sql) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let limit = within.min(500).max(1);
+        let tools = match stmt.query_map(params![limit, session_id], |row| row.get(0)) {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect::<Vec<String>>(),
+            Err(_) => return false,
+        };
+        tools.iter().any(|tool| wanted.contains(&tool.as_str()))
+    }
+
     // --- Credentials ---
 
     pub fn store_credential(&self, name: &str, value: &str, tier: u8) {

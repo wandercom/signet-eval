@@ -431,6 +431,20 @@ pub(crate) fn evaluate_condition(
         }
     }
 
+    // has_recent_tool('a|b', within) — a recent allowed action in this session has
+    // a tool name exactly equal to one of the names. Never looks at parameters.
+    // Fails closed: no vault = false.
+    if let Some(args) = strip_fn(cond, "has_recent_tool") {
+        let parts: Vec<&str> = args.splitn(2, ',').collect();
+        if parts.len() == 2 {
+            let names = extract_quoted(parts[0]).unwrap_or_default();
+            let within: u32 = parts[1].trim().parse().unwrap_or(50);
+            return Ok(vault
+                .map(|v| v.has_recent_allowed_tool(&names, within))
+                .unwrap_or(false));
+        }
+    }
+
     // contains_masked_value(parameters | field) — the original input holds the
     // literal value of a key from the user's secret_mask reference files.
     // Never matches when no reference file is configured. The input is not
@@ -1218,6 +1232,7 @@ const KNOWN_CONDITION_FNS: &[&str] = &[
     "any_of",
     "has_credential",
     "has_recent_action",
+    "has_recent_tool",
     "has_current_session",
     "contains_masked_value",
     "not",
@@ -2126,7 +2141,7 @@ pub fn self_protection_rules() -> Vec<PolicyRule> {
                 // and Cursor reports MCP calls through Claude-compatible hooks as `MCP:<tool>`
                 // with no server name, so only Kindex's distinctive tag tools count there.
                 // Codex turns the hyphen into an underscore: `mcp__lane_kindex__<tool>`.
-                "or(not(has_current_session()), not(has_recent_action('mcp__kindex__tag_start|mcp__kindex__tag_resume|mcp__kindex__search|mcp__kindex__context|mcp__kindex__ask|mcp__lane-kindex__tag_start|mcp__lane-kindex__tag_resume|mcp__lane-kindex__search|mcp__lane-kindex__context|mcp__lane-kindex__ask|mcp__lane_kindex__tag_start|mcp__lane_kindex__tag_resume|mcp__lane_kindex__search|mcp__lane_kindex__context|mcp__lane_kindex__ask|MCP:tag_start|MCP:tag_resume', 200)))".into(),
+                "or(not(has_current_session()), not(has_recent_tool('mcp__kindex__tag_start|mcp__kindex__tag_resume|mcp__kindex__search|mcp__kindex__context|mcp__kindex__ask|mcp__lane-kindex__tag_start|mcp__lane-kindex__tag_resume|mcp__lane-kindex__search|mcp__lane-kindex__context|mcp__lane-kindex__ask|mcp__lane_kindex__tag_start|mcp__lane_kindex__tag_resume|mcp__lane_kindex__search|mcp__lane_kindex__context|mcp__lane_kindex__ask|MCP:tag_start|MCP:tag_resume', 200)))".into(),
             ],
             action: Decision::Deny,
             locked: true,
