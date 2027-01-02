@@ -1648,6 +1648,151 @@ rules:
         crate::vault::clear_test_session_id();
     }
 
+    /// Contract: only an exact, logged tool name from the accepted Kindex set
+    /// lets a Codex `apply_patch` past `require_kindex_engagement_before_edits`.
+    /// Falsifier: wildcard `_` (SQL LIKE), substring, case-insensitive or
+    /// parameter matching admits a near-miss below.
+    #[test]
+    fn codex_apply_patch_needs_exact_kindex_engagement_name() {
+        const RULE: &str = "require_kindex_engagement_before_edits";
+        const ACCEPTED: [&str; 17] = [
+            "mcp__kindex__tag_start",
+            "mcp__kindex__tag_resume",
+            "mcp__kindex__search",
+            "mcp__kindex__context",
+            "mcp__kindex__ask",
+            "mcp__lane-kindex__tag_start",
+            "mcp__lane-kindex__tag_resume",
+            "mcp__lane-kindex__search",
+            "mcp__lane-kindex__context",
+            "mcp__lane-kindex__ask",
+            "mcp__lane_kindex__tag_start",
+            "mcp__lane_kindex__tag_resume",
+            "mcp__lane_kindex__search",
+            "mcp__lane_kindex__context",
+            "mcp__lane_kindex__ask",
+            "MCP:tag_start",
+            "MCP:tag_resume",
+        ];
+        let codex = |tool: &str, input: Value| {
+            parse_tool_call_input(
+                serde_json::json!({
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": tool,
+                    "tool_input": input
+                }),
+                HookAdapter::Codex,
+            )
+            .unwrap()
+        };
+        let policy = policy::default_policy();
+        let patch = codex(
+            "apply_patch",
+            serde_json::json!({
+                "command": "*** Begin Patch\n*** Update File: src/lib.rs\n-a\n+b\n*** End Patch\n"
+            }),
+        );
+        // `earlier`: None leaves the ledger empty; otherwise the Codex call and
+        // the decision it was logged with.
+        let after = |earlier: Option<(&str, Value, &str)>| {
+            let dir = tempfile::tempdir().unwrap();
+            let key = crate::vault::derive_master_key("testpass", &[0u8; 16]);
+            let vault = Vault::new(key, dir.path().join("state.db"));
+            crate::vault::set_test_session_id(Some("codex-lane"));
+            let logged = earlier.map(|(tool, input, decision)| {
+                let call = codex(tool, input);
+                let detail = serde_json::to_string(&call.parameters).unwrap();
+                vault.log_action(&call.tool_name, decision, "", 0.0, &detail);
+                call.tool_name
+            });
+            let result = policy::evaluate(&patch, &policy, Some(&vault));
+            crate::vault::clear_test_session_id();
+            (logged, result)
+        };
+
+        for tool in [
+            "mcp__lane_kindex__tag_start",
+            "mcp__lane_kindex__tag_resume",
+            "mcp__lane_kindex__search",
+            "mcp__lane_kindex__context",
+            "mcp__lane_kindex__ask",
+        ] {
+            let (_, result) = after(Some((tool, serde_json::json!({"query": "x"}), "allow")));
+            assert_eq!(result.decision, Decision::Allow, "{tool}");
+            assert_ne!(result.matched_rule.as_deref(), Some(RULE), "{tool}");
+        }
+
+        let query = |q: &str| serde_json::json!({"query": q});
+        // About 100 KB of padding around an accepted name.
+        let pad = "a".repeat(50_000);
+        let huge_name = format!("{pad}mcp__lane_kindex__search{pad}");
+        let huge_param = query(&huge_name);
+        let mut admitted = Vec::new();
+        for case in [
+            // `_` in an accepted name is a literal underscore, not a wildcard.
+            ("mcp__laneXkindex__search", query("x"), "allow"),
+            ("mcpX_lane_kindex__search", query("x"), "allow"),
+            ("mcp_Xlane_kindex__search", query("x"), "allow"),
+            ("mcp__lane_kindexX_search", query("x"), "allow"),
+            ("mcp__lane_kindex_Xsearch", query("x"), "allow"),
+            ("mcp__kindex__tagXstart", query("x"), "allow"),
+            // Whole name only.
+            ("xmcp__lane_kindex__search", query("x"), "allow"),
+            ("mcp__lane_kindex__search_v2", query("x"), "allow"),
+            ("mcp__other__MCP:tag_start", query("x"), "allow"),
+            ("MCP:tag_start_all", query("x"), "allow"),
+            // Case-sensitive.
+            ("MCP__LANE_KINDEX__SEARCH", query("x"), "allow"),
+            ("mcp__lane_kindex__Search", query("x"), "allow"),
+            ("mcp:tag_start", query("x"), "allow"),
+            // Unicode lookalikes: Cyrillic е/а, fullwidth low line U+FF3F.
+            ("mcp__lane_kindex__s\u{0435}arch", query("x"), "allow"),
+            ("MCP:t\u{0430}g_start", query("x"), "allow"),
+            ("mcp__lane\u{FF3F}kindex__search", query("x"), "allow"),
+            // Embedded null byte, with and without text after it.
+            ("mcp__lane_kindex__search\0", query("x"), "allow"),
+            ("mcp__lane_kindex__search\0tail", query("x"), "allow"),
+            // Oversized name containing an accepted name.
+            (huge_name.as_str(), query("x"), "allow"),
+            // A Kindex name in parameters never counts, whatever its size.
+            (
+                "mcp__other__lookup",
+                query("mcp__lane_kindex__search"),
+                "allow",
+            ),
+            ("mcp__other__lookup", huge_param, "allow"),
+            (
+                "shell",
+                serde_json::json!({"command": ["echo", "mcp__kindex__tag_start"]}),
+                "allow",
+            ),
+            // Only allowed calls count.
+            ("mcp__lane_kindex__search", query("x"), "deny"),
+        ]
+        .into_iter()
+        .map(Some)
+        .chain([None])
+        // empty ledger
+        {
+            let logged_as = case.as_ref().map_or("-", |(_, _, decision)| *decision);
+            let (logged, result) = after(case);
+            let label: String = format!("{logged:?}").chars().take(80).collect();
+            if let (Some(name), "allow") = (&logged, logged_as) {
+                assert!(!ACCEPTED.contains(&name.as_str()), "fixture: {label}");
+            }
+            if result.decision != Decision::Deny || result.matched_rule.as_deref() != Some(RULE) {
+                admitted.push(format!(
+                    "{label} ({logged_as}): {:?} {:?}",
+                    result.decision, result.matched_rule
+                ));
+            }
+        }
+        assert!(
+            admitted.is_empty(),
+            "near-misses not denied by {RULE}: {admitted:#?}"
+        );
+    }
+
     #[test]
     fn agent_model_gates_cloud_tools_and_fails_closed_when_unknown() {
         let compiled = model_gate_policy();

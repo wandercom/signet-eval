@@ -93,7 +93,7 @@ examples/
 
 `contains`, `any_of`, `param_eq`, `param_ne`, `param_gt`, `param_lt`,
 `param_contains`, `matches`, `has_credential`, `spend_gt`,
-`spend_plus_amount_gt`, `has_recent_action`, `not`, `or`, `true`/`false`
+`spend_plus_amount_gt`, `has_recent_action`, `has_recent_tool`, `not`, `or`, `true`/`false`
 
 ## MCP Server Tools (17)
 

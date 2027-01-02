@@ -358,6 +358,7 @@ and `{matched_param.X}`. See `examples/inject_examples.yaml`.
 | `not(condition)` | Negate condition | `not(param_eq(format, 'json'))` |
 | `or(A \|\| B)` | Either condition | `or(contains(parameters, '-f') \|\| contains(parameters, '--force'))` |
 | `has_recent_action('search', N)` | Recent allowed action matches in tool name or detail; pipe-delimited OR | `has_recent_action('EnterPlanMode\|TaskCreate', 500)` |
+| `has_recent_tool('name', N)` | One of the last N allowed actions in this session has a tool name exactly equal (case-sensitive) to a listed name; pipe-delimited OR; parameters never count | `has_recent_tool('mcp__kindex__search\|mcp__kindex__context', 200)` |
 | `has_current_session()` | Hook host supplied a distinct chat/session identifier | `has_current_session()` |
 | `contains_masked_value(parameters)` | Tool input holds a literal value from the [secret masking](#secret-masking) reference files; also takes a field name. Never matches without a config | `contains_masked_value(command)` |
 | `true` / `false` | Literal | `true` |

@@ -431,6 +431,20 @@ pub(crate) fn evaluate_condition(
         }
     }
 
+    // has_recent_tool('a|b', within) — a recent allowed action in this session has
+    // a tool name exactly equal to one of the names. Never looks at parameters.
+    // Fails closed: no vault = false.
+    if let Some(args) = strip_fn(cond, "has_recent_tool") {
+        let parts: Vec<&str> = args.splitn(2, ',').collect();
+        if parts.len() == 2 {
+            let names = extract_quoted(parts[0]).unwrap_or_default();
+            let within: u32 = parts[1].trim().parse().unwrap_or(50);
+            return Ok(vault
+                .map(|v| v.has_recent_allowed_tool(&names, within))
+                .unwrap_or(false));
+        }
+    }
+
     // contains_masked_value(parameters | field) — the original input holds the
     // literal value of a key from the user's secret_mask reference files.
     // Never matches when no reference file is configured. The input is not
@@ -1198,6 +1212,7 @@ const KNOWN_CONDITION_FNS: &[&str] = &[
     "any_of",
     "has_credential",
     "has_recent_action",
+    "has_recent_tool",
     "has_current_session",
     "contains_masked_value",
     "not",
@@ -2105,7 +2120,8 @@ pub fn self_protection_rules() -> Vec<PolicyRule> {
                 // Factory lanes name their own Kindex server `lane-kindex` (Cursor, Antigravity),
                 // and Cursor reports MCP calls through Claude-compatible hooks as `MCP:<tool>`
                 // with no server name, so only Kindex's distinctive tag tools count there.
-                "or(not(has_current_session()), not(has_recent_action('mcp__kindex__tag_start|mcp__kindex__tag_resume|mcp__kindex__search|mcp__kindex__context|mcp__kindex__ask|mcp__lane-kindex__tag_start|mcp__lane-kindex__tag_resume|mcp__lane-kindex__search|mcp__lane-kindex__context|mcp__lane-kindex__ask|MCP:tag_start|MCP:tag_resume', 200)))".into(),
+                // Codex turns the hyphen into an underscore: `mcp__lane_kindex__<tool>`.
+                "or(not(has_current_session()), not(has_recent_tool('mcp__kindex__tag_start|mcp__kindex__tag_resume|mcp__kindex__search|mcp__kindex__context|mcp__kindex__ask|mcp__lane-kindex__tag_start|mcp__lane-kindex__tag_resume|mcp__lane-kindex__search|mcp__lane-kindex__context|mcp__lane-kindex__ask|mcp__lane_kindex__tag_start|mcp__lane_kindex__tag_resume|mcp__lane_kindex__search|mcp__lane_kindex__context|mcp__lane_kindex__ask|MCP:tag_start|MCP:tag_resume', 200)))".into(),
             ],
             action: Decision::Deny,
             locked: true,
@@ -5019,11 +5035,26 @@ rules:
         // `MCP:tag_start`/`MCP:search` and its edits were denied for good.
         let policy = default_policy();
         let edit = make_call("Write", serde_json::json!({"file_path": "/repo/src/a.ts"}));
+        // Accepted set is the contract's 17 names, listed in full (direct oracle).
         for (logged, engages) in [
+            ("mcp__kindex__tag_start", true),
+            ("mcp__kindex__tag_resume", true),
+            ("mcp__kindex__search", true),
+            ("mcp__kindex__context", true),
+            ("mcp__kindex__ask", true),
             ("MCP:tag_start", true),
             ("MCP:tag_resume", true),
             ("mcp__lane-kindex__tag_start", true),
+            ("mcp__lane-kindex__tag_resume", true),
             ("mcp__lane-kindex__search", true),
+            ("mcp__lane-kindex__context", true),
+            ("mcp__lane-kindex__ask", true),
+            // Codex reports the same server with an underscore.
+            ("mcp__lane_kindex__tag_start", true),
+            ("mcp__lane_kindex__tag_resume", true),
+            ("mcp__lane_kindex__search", true),
+            ("mcp__lane_kindex__context", true),
+            ("mcp__lane_kindex__ask", true),
             ("MCP:search", false),
             ("mcp__other__tag_start", false),
         ] {
@@ -5040,6 +5071,18 @@ rules:
             );
         }
         crate::vault::clear_test_session_id();
+    }
+
+    #[test]
+    fn test_default_policy_validates_without_errors() {
+        // A built-in condition the validator rejects would ship a policy that
+        // `signet-eval validate` reports as broken.
+        let errors: Vec<_> = validate_system_policy(&baseline_system_config())
+            .into_iter()
+            .filter(|d| matches!(d.severity, DiagnosticSeverity::Error))
+            .map(|d| format!("{}: {}", d.rule_name, d.error))
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]
