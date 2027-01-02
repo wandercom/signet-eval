@@ -212,6 +212,52 @@ rules:
 
 Rules are evaluated in order — first match wins. Multiple conditions on a rule are AND'd. Rules with `locked: true` cannot be modified through the MCP management server.
 
+## Headless / hosted sandboxes
+
+On a trusted machine, use a private key file containing a 32-byte Ed25519 seed
+encoded as 64 lowercase hex characters, with an optional trailing newline.
+Sign the final policy files before deploying them.
+
+```bash
+signet-eval sign-policy --key /path/to/private-seed.hex
+```
+
+This writes `policy.yaml.sig` and `rules.yaml.sig` beside their YAML files. Each
+signature covers both files, so files from two signed bundles can't be mixed, and
+with no `rules.yaml` the pair counts it as empty, so deleting a signed `rules.yaml`
+(with or without its `.sig`) fails verification. The signed message is
+`signet-policy-sig-v2\0` + role (`policy` or `rules`) + `\0` + SHA-256 of
+`policy.yaml` + SHA-256 of `rules.yaml` (empty when absent). Use `--policy-path` and `--rules-path` before
+`sign-policy` if the hook uses custom paths. The MCP server and proxy read
+policy files from `SIGNET_DIR` when it is set. Keep the seed on the signing
+machine. Ship the YAML files and their `.sig` sidecars read-only, and pin the
+printed `SIGNET_POLICY_PUBKEY=<64 hex characters>` in the sandbox's trusted
+environment.
+
+Run `signet-eval validate` with the pin set to record the signature result.
+`signet-eval validate --signature-status` also reports an unset pin as inactive.
+A missing or unparseable `policy.yaml`, a malformed pin, or a missing or invalid
+signature triggers a warning and fails closed: every call is denied, built-in ASK
+and ENSURE rules included, so a failed check never loosens a stricter signed policy.
+If `rules.yaml` verifies but fails to parse, Signet warns and uses the verified
+system policy alone. A configured vault requires its HMAC checks to pass as
+well. Re-sign after editing either file.
+
+Signatures cover the YAML files. While the pin is set, the hook ignores the
+disable and pause state files under `SIGNET_DIR` (`disabled`, `pause_until`,
+session disables and rule pauses), which are outside signature coverage:
+nothing inside the sandbox can switch enforcement off. `signet-eval disable` and
+`pause` refuse with an error, and `status` reports the pinned state. Without a pin
+they work as before.
+
+This protects the policy files, not the rest of the agent's setup. Pin the key,
+and keep the hook and agent settings, where the agent can't change them (the
+harness or launcher sets them, root-owned and read-only); an agent that can
+rewrite its own settings or the binary is outside what signatures can cover. An older signed pair
+of files with its matching `.sig` files can be replayed while the same public key is pinned. To
+revoke an older policy, rotate the key, re-sign the current files, and update
+the pin.
+
 ## ENSURE check context
 
 User-managed ENSURE scripts receive the original normalized tool name and input

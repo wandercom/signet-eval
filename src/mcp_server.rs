@@ -34,24 +34,102 @@ fn load_rules_raw() -> Vec<PolicyRule> {
     crate::policy::load_rules(&rules_path())
 }
 
-fn save_rules(rules: &[PolicyRule]) {
-    let path = rules_path();
+/// Writes YAML, reporting failure (e.g. a read-only, signed deployment) so no change is claimed that wasn't made.
+fn save_yaml(
+    path: &std::path::Path,
+    yaml: Result<String, serde_yaml::Error>,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    if let Ok(yaml) = serde_yaml::to_string(rules) {
-        std::fs::write(&path, &yaml).ok();
+    let yaml = yaml.map_err(|err| format!("Could not serialize {}: {err}", path.display()))?;
+    let failed = |err: std::io::Error| format!("Could not write {}: {err}", path.display());
+    // An existing file is replaced where it really lives (a linked policy keeps its link), and only if it could be
+    // written in place: a read-only file stays read-only, as a plain write would have left it.
+    let target = match std::fs::canonicalize(path) {
+        Ok(target) => target,
+        // No file yet: create it
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(path).is_err() =>
+        {
+            path.to_path_buf()
+        }
+        // A link to a missing file: refuse rather than replace the link with a plain file
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "Could not write {}: it links to a file that does not exist",
+                path.display()
+            ))
+        }
+        // Anything else (permission denied, a link loop): report it as it is
+        Err(err) => return Err(failed(err)),
+    };
+    if target.exists() {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .map_err(failed)?;
+        // Replacing a file with other hard links would leave them serving the old policy while this edit claims
+        // success: refuse instead
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let links = std::fs::metadata(&target).map_err(failed)?.nlink();
+            if links > 1 {
+                return Err(format!(
+                    "Could not write {}: the file has {links} hard links, and replacing it would leave the others on \
+                     the old policy",
+                    path.display()
+                ));
+            }
+        }
     }
+    // Write beside the file, then rename over it: a failed or partial write never leaves a truncated policy
+    let dir = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    };
+    // Created as a plain write would create it (0666 less the umask; tempfile's own default is 0600), then given the
+    // replaced file's mode when there is one
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut staged = builder.tempfile_in(dir).map_err(failed)?;
+    if let Ok(meta) = std::fs::metadata(&target) {
+        staged
+            .as_file()
+            .set_permissions(meta.permissions())
+            .map_err(failed)?;
+    }
+    use std::io::Write;
+    staged.write_all(yaml.as_bytes()).map_err(failed)?;
+    staged.as_file().sync_all().map_err(failed)?;
+    staged.persist(&target).map_err(|err| failed(err.error))?;
+    Ok(())
 }
 
-fn save_policy(config: &PolicyConfig) {
-    let path = policy_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok();
+thread_local! {
+    /// Set when a tool's policy or rules write failed, so `call_tool` reports `isError: true`.
+    static WRITE_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn flag_write_failure<T>(result: Result<T, String>) -> Result<T, String> {
+    if result.is_err() {
+        WRITE_FAILED.with(|failed| failed.set(true));
     }
-    if let Ok(yaml) = serde_yaml::to_string(config) {
-        std::fs::write(&path, &yaml).ok();
-    }
+    result
+}
+
+fn save_rules(rules: &[PolicyRule]) -> Result<(), String> {
+    flag_write_failure(save_yaml(&rules_path(), serde_yaml::to_string(rules)))
+}
+
+fn save_policy(config: &PolicyConfig) -> Result<(), String> {
+    flag_write_failure(save_yaml(&policy_path(), serde_yaml::to_string(config)))
 }
 
 /// Auto-sign both policy and rules files after MCP modifications (if vault is available).
@@ -268,8 +346,14 @@ impl ServerHandler for SignetMcpServer {
             let empty = serde_json::Map::new();
             let args_map = request.arguments.as_ref().unwrap_or(&empty);
             let args = &args_map;
+            WRITE_FAILED.with(|failed| failed.set(false));
             let result = handle_tool(&request.name, args);
-            Ok(CallToolResult::success(vec![ContentBlock::text(result)]))
+            let content = vec![ContentBlock::text(result)];
+            if WRITE_FAILED.with(|failed| failed.replace(false)) {
+                Ok(CallToolResult::error(content))
+            } else {
+                Ok(CallToolResult::success(content))
+            }
         }
     }
 }
@@ -295,6 +379,7 @@ fn handle_tool(name: &str, args: &serde_json::Map<String, Value>) -> String {
         "signet_condition_help" => handle_condition_help(),
         "signet_reorder_rule" => handle_reorder_rule(args),
         "signet_edit_rule" => handle_edit_rule(args),
+        // HMAC signing never changes the YAML, so no Ed25519 re-sign is due
         "signet_sign_policy" => handle_sign_policy(),
         "signet_reset_session" => handle_reset_session(),
         "signet_use_credential" => handle_use_credential(args),
@@ -306,6 +391,15 @@ fn handle_tool(name: &str, args: &serde_json::Map<String, Value>) -> String {
         _ => format!("Unknown tool: {name}"),
     };
     crate::secret_mask::mask(&result)
+}
+
+fn with_resign_notice(mut result: String) -> String {
+    if std::env::var_os(crate::policy_signature::PUBKEY_ENV).is_some() {
+        result.push_str(
+            "\nThe policy must be re-signed with `signet-eval sign-policy` on the signing machine.",
+        );
+    }
+    result
 }
 
 fn handle_list_rules() -> String {
@@ -485,9 +579,13 @@ fn handle_add_rule(args: &serde_json::Map<String, Value>) -> String {
         ensure,
         inject: None,
     });
-    save_rules(&user_rules);
+    if let Err(error) = save_rules(&user_rules) {
+        return error;
+    }
     auto_sign();
-    format!("Added rule '{name}' ({action:?}) to user rules: {reason}")
+    with_resign_notice(format!(
+        "Added rule '{name}' ({action:?}) to user rules: {reason}"
+    ))
 }
 
 fn handle_remove_rule(args: &serde_json::Map<String, Value>) -> String {
@@ -511,9 +609,11 @@ fn handle_remove_rule(args: &serde_json::Map<String, Value>) -> String {
     if user_rules.len() == before {
         return format!("Rule '{name}' not found in user rules.");
     }
-    save_rules(&user_rules);
+    if let Err(error) = save_rules(&user_rules) {
+        return error;
+    }
     auto_sign();
-    format!("Removed rule '{name}' from user rules.")
+    with_resign_notice(format!("Removed rule '{name}' from user rules."))
 }
 
 fn handle_set_limit(args: &serde_json::Map<String, Value>) -> String {
@@ -552,9 +652,11 @@ fn handle_set_limit(args: &serde_json::Map<String, Value>) -> String {
         ensure: None,
         inject: None,
     });
-    save_policy(&config);
+    if let Err(error) = save_policy(&config) {
+        return error;
+    }
     auto_sign();
-    format!("Set ${max_amount:.0}/{per} limit on {category}.")
+    with_resign_notice(format!("Set ${max_amount:.0}/{per} limit on {category}."))
 }
 
 fn handle_status() -> String {
@@ -685,6 +787,7 @@ fn handle_validate(args: &serde_json::Map<String, Value>) -> String {
     match crate::policy::load_policy_config(&path) {
         Ok(mut config) => {
             if fix {
+                let original = config.clone();
                 let result = crate::policy::fix_system_policy(&mut config);
                 if result.rules_removed.is_empty() && result.rules_modified.is_empty() {
                     lines.push(format!(
@@ -692,9 +795,18 @@ fn handle_validate(args: &serde_json::Map<String, Value>) -> String {
                         config.rules.len()
                     ));
                 } else {
-                    lines.push(format!("Fixed: {}", result.description));
-                    save_policy(&config);
-                    auto_sign();
+                    match save_policy(&config) {
+                        Ok(()) => {
+                            lines
+                                .push(with_resign_notice(format!("Fixed: {}", result.description)));
+                            auto_sign();
+                        }
+                        Err(error) => {
+                            lines.push(format!("Not fixed: {error}"));
+                            // Nothing was written: report the policy as it still is
+                            config = original;
+                        }
+                    }
                 }
             }
             let diagnostics = crate::policy::validate_system_policy(&config);
@@ -748,8 +860,15 @@ fn handle_test(args: &serde_json::Map<String, Value>) -> String {
         .cloned()
         .unwrap_or(serde_json::Value::Object(Default::default()));
 
-    let policy = crate::policy::load_merged_policy(&policy_path(), &rules_path());
+    let policy_path = policy_path();
+    let rules_path = rules_path();
     let v = vault::try_load_vault();
+    let policy = crate::policy_signature::load_for_decision(
+        &policy_path,
+        &rules_path,
+        v.as_ref().map(vault::Vault::session_key),
+    )
+    .unwrap_or_else(|| crate::policy::load_merged_policy(&policy_path, &rules_path));
     let call = crate::policy::ToolCall {
         tool_name: tool_name.to_string(),
         parameters: tool_input,
@@ -801,12 +920,14 @@ fn handle_reorder_rule(args: &serde_json::Map<String, Value>) -> String {
             let rule = user_rules.remove(old_idx);
             let new_idx = (position - 1).min(user_rules.len());
             user_rules.insert(new_idx, rule);
-            save_rules(&user_rules);
+            if let Err(error) = save_rules(&user_rules) {
+                return error;
+            }
             auto_sign();
-            format!(
+            with_resign_notice(format!(
                 "Moved user rule '{name}' to position {} (within user rules).",
                 new_idx + 1
-            )
+            ))
         }
     }
 }
@@ -915,9 +1036,14 @@ fn handle_edit_rule(args: &serde_json::Map<String, Value>) -> String {
                 });
                 changes.push("ensure");
             }
-            save_rules(&user_rules);
+            if let Err(error) = save_rules(&user_rules) {
+                return error;
+            }
             auto_sign();
-            format!("Updated user rule '{name}': changed {}", changes.join(", "))
+            with_resign_notice(format!(
+                "Updated user rule '{name}': changed {}",
+                changes.join(", ")
+            ))
         }
     }
 }
