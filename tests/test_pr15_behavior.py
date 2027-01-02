@@ -93,5 +93,82 @@ class InstallModern(unittest.TestCase):
                 self.assertTrue(os.path.exists(os.path.join(d['signet'], 'disabled')))
 
 
+class CodexKindexEngagement(unittest.TestCase):
+    """The real hook logs a Codex session's Kindex call and lets only that session edit."""
+    KINDEX_DENY = 'No Kindex session engagement'
+    PATCH = {'command': '*** Begin Patch\n*** Update File: src/lib.rs\n-a\n+b\n*** End Patch\n'}
+
+    def setUp(self):
+        self.assertTrue(os.path.isabs(BIN) and os.access(BIN, os.X_OK), 'SIGNET_EVAL_BINARY must be an absolute executable path')
+        self.tmp = tempfile.mkdtemp(prefix='pr34-')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        d = {k: os.path.join(self.tmp, k) for k in ('home', 'signet', 'cwd')}
+        for p in d.values():
+            os.makedirs(p)
+        self.cwd = d['cwd']
+        # Built from essentials only, so no inherited SIGNET*, CODEX*, CLAUDE* or other session ids.
+        self.env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': d['home'],
+                    'SIGNET_DIR': d['signet'], 'TMPDIR': self.tmp}
+        self.setup_vault('pr34-passphrase')
+
+    def setup_vault(self, passphrase):
+        import pty, select, time
+        pid, fd = pty.fork()
+        if pid == 0:
+            try:
+                os.chdir(self.cwd)
+                os.execve(BIN, [BIN, 'setup'], self.env)
+            finally:
+                os._exit(127)
+        out, status, deadline = b'', None, time.monotonic() + 15
+
+        def read(wait):
+            try:
+                return os.read(fd, 1024) if select.select([fd], [], [], wait)[0] else None
+            except OSError:
+                return b''
+        try:
+            for prompt in (b'Create vault passphrase:', b'Confirm passphrase:'):
+                while prompt not in out:
+                    left = deadline - time.monotonic()
+                    self.assertGreater(left, 0, 'timed out waiting for %r: %r' % (prompt, out[-300:]))
+                    chunk = read(left)
+                    self.assertNotEqual(chunk, b'', 'setup closed its terminal early: %r' % out[-300:])
+                    out += chunk or b''
+                os.write(fd, passphrase.encode() + b'\n')
+                out = out.replace(prompt, b'', 1)
+            while status is None:
+                self.assertGreater(deadline - time.monotonic(), 0, 'setup did not exit: %r' % out[-300:])
+                out += read(0.1) or b''
+                done, st = os.waitpid(pid, os.WNOHANG)
+                status = st if done else None
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0, out[-300:])
+        finally:
+            os.close(fd)  # hangs up the child's terminal if it is still running
+            reap = time.monotonic() + 5
+            while status is None and time.monotonic() < reap:
+                done, st = os.waitpid(pid, os.WNOHANG)
+                status = st if done else time.sleep(0.05)
+
+    def hook(self, session, tool, tool_input):
+        payload = {'hook_event_name': 'PreToolUse', 'session_id': session, 'cwd': self.cwd,
+                   'tool_name': tool, 'tool_input': tool_input}
+        r = subprocess.run([BIN, '--adapter', 'codex'], input=json.dumps(payload), cwd=self.cwd,
+                           env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stderr[-300:])
+        return r.stdout
+
+    def assert_kindex_denied(self, out):
+        h = last_json(out).get('hookSpecificOutput', {})
+        self.assertEqual(h.get('permissionDecision'), 'deny', out[-300:])
+        self.assertIn(self.KINDEX_DENY, h.get('permissionDecisionReason', ''), out[-300:])
+
+    def test_lane_kindex_search_lets_only_its_own_session_apply_patch(self):
+        self.assert_kindex_denied(self.hook('session-a', 'apply_patch', self.PATCH))
+        self.assertEqual(self.hook('session-a', 'mcp__lane_kindex__search', {'query': 'x'}).strip(), '')
+        self.assertEqual(self.hook('session-a', 'apply_patch', self.PATCH).strip(), '', 'Codex prints nothing for allow')
+        self.assert_kindex_denied(self.hook('session-b', 'apply_patch', self.PATCH))
+
+
 if __name__ == '__main__':
     unittest.main()
