@@ -5054,14 +5054,26 @@ rules:
         // `MCP:tag_start`/`MCP:search` and its edits were denied for good.
         let policy = default_policy();
         let edit = make_call("Write", serde_json::json!({"file_path": "/repo/src/a.ts"}));
+        // Accepted set is the contract's 17 names, listed in full (direct oracle).
         for (logged, engages) in [
+            ("mcp__kindex__tag_start", true),
+            ("mcp__kindex__tag_resume", true),
+            ("mcp__kindex__search", true),
+            ("mcp__kindex__context", true),
+            ("mcp__kindex__ask", true),
             ("MCP:tag_start", true),
             ("MCP:tag_resume", true),
             ("mcp__lane-kindex__tag_start", true),
+            ("mcp__lane-kindex__tag_resume", true),
             ("mcp__lane-kindex__search", true),
+            ("mcp__lane-kindex__context", true),
+            ("mcp__lane-kindex__ask", true),
             // Codex reports the same server with an underscore.
             ("mcp__lane_kindex__tag_start", true),
+            ("mcp__lane_kindex__tag_resume", true),
             ("mcp__lane_kindex__search", true),
+            ("mcp__lane_kindex__context", true),
+            ("mcp__lane_kindex__ask", true),
             ("MCP:search", false),
             ("mcp__other__tag_start", false),
         ] {
@@ -5078,6 +5090,18 @@ rules:
             );
         }
         crate::vault::clear_test_session_id();
+    }
+
+    #[test]
+    fn test_default_policy_validates_without_errors() {
+        // A built-in condition the validator rejects would ship a policy that
+        // `signet-eval validate` reports as broken.
+        let errors: Vec<_> = validate_system_policy(&baseline_system_config())
+            .into_iter()
+            .filter(|d| matches!(d.severity, DiagnosticSeverity::Error))
+            .map(|d| format!("{}: {}", d.rule_name, d.error))
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]

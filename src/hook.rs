@@ -1645,6 +1645,116 @@ rules:
         crate::vault::clear_test_session_id();
     }
 
+    /// Contract: only an exact, logged tool name from the accepted Kindex set
+    /// lets a Codex `apply_patch` past `require_kindex_engagement_before_edits`.
+    /// Falsifier: wildcard `_` (SQL LIKE), substring, case-insensitive or
+    /// parameter matching admits a near-miss below.
+    #[test]
+    fn codex_apply_patch_needs_exact_kindex_engagement_name() {
+        const RULE: &str = "require_kindex_engagement_before_edits";
+        const ACCEPTED: [&str; 17] = [
+            "mcp__kindex__tag_start",
+            "mcp__kindex__tag_resume",
+            "mcp__kindex__search",
+            "mcp__kindex__context",
+            "mcp__kindex__ask",
+            "mcp__lane-kindex__tag_start",
+            "mcp__lane-kindex__tag_resume",
+            "mcp__lane-kindex__search",
+            "mcp__lane-kindex__context",
+            "mcp__lane-kindex__ask",
+            "mcp__lane_kindex__tag_start",
+            "mcp__lane_kindex__tag_resume",
+            "mcp__lane_kindex__search",
+            "mcp__lane_kindex__context",
+            "mcp__lane_kindex__ask",
+            "MCP:tag_start",
+            "MCP:tag_resume",
+        ];
+        let codex = |tool: &str, input: Value| {
+            parse_tool_call_input(
+                serde_json::json!({
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": tool,
+                    "tool_input": input
+                }),
+                HookAdapter::Codex,
+            )
+            .unwrap()
+        };
+        let policy = policy::default_policy();
+        let patch = codex(
+            "apply_patch",
+            serde_json::json!({
+                "command": "*** Begin Patch\n*** Update File: src/lib.rs\n-a\n+b\n*** End Patch\n"
+            }),
+        );
+        let after = |tool: &str, input: Value| {
+            let dir = tempfile::tempdir().unwrap();
+            let key = crate::vault::derive_master_key("testpass", &[0u8; 16]);
+            let vault = Vault::new(key, dir.path().join("state.db"));
+            crate::vault::set_test_session_id(Some("codex-lane"));
+            let earlier = codex(tool, input);
+            let detail = serde_json::to_string(&earlier.parameters).unwrap();
+            vault.log_action(&earlier.tool_name, "allow", "", 0.0, &detail);
+            let result = policy::evaluate(&patch, &policy, Some(&vault));
+            crate::vault::clear_test_session_id();
+            (earlier.tool_name, result)
+        };
+
+        for tool in [
+            "mcp__lane_kindex__tag_start",
+            "mcp__lane_kindex__tag_resume",
+            "mcp__lane_kindex__search",
+            "mcp__lane_kindex__context",
+            "mcp__lane_kindex__ask",
+        ] {
+            let (_, result) = after(tool, serde_json::json!({"query": "x"}));
+            assert_eq!(result.decision, Decision::Allow, "{tool}");
+            assert_ne!(result.matched_rule.as_deref(), Some(RULE), "{tool}");
+        }
+
+        let query = |q: &str| serde_json::json!({"query": q});
+        let mut admitted = Vec::new();
+        for (tool, input) in [
+            // `_` in an accepted name is a literal underscore, not a wildcard.
+            ("mcp__laneXkindex__search", query("x")),
+            ("mcpX_lane_kindex__search", query("x")),
+            ("mcp_Xlane_kindex__search", query("x")),
+            ("mcp__lane_kindexX_search", query("x")),
+            ("mcp__lane_kindex_Xsearch", query("x")),
+            ("mcp__kindex__tagXstart", query("x")),
+            // Whole name only.
+            ("xmcp__lane_kindex__search", query("x")),
+            ("mcp__lane_kindex__search_v2", query("x")),
+            ("mcp__other__MCP:tag_start", query("x")),
+            ("MCP:tag_start_all", query("x")),
+            // Case-sensitive.
+            ("MCP__LANE_KINDEX__SEARCH", query("x")),
+            ("mcp__lane_kindex__Search", query("x")),
+            ("mcp:tag_start", query("x")),
+            // A Kindex name in parameters never counts.
+            ("mcp__other__lookup", query("mcp__lane_kindex__search")),
+            (
+                "shell",
+                serde_json::json!({"command": ["echo", "mcp__kindex__tag_start"]}),
+            ),
+        ] {
+            let (logged, result) = after(tool, input);
+            assert!(!ACCEPTED.contains(&logged.as_str()), "fixture: {logged}");
+            if result.decision != Decision::Deny || result.matched_rule.as_deref() != Some(RULE) {
+                admitted.push(format!(
+                    "{logged}: {:?} {:?}",
+                    result.decision, result.matched_rule
+                ));
+            }
+        }
+        assert!(
+            admitted.is_empty(),
+            "near-misses not denied by {RULE}: {admitted:#?}"
+        );
+    }
+
     #[test]
     fn agent_model_gates_cloud_tools_and_fails_closed_when_unknown() {
         let compiled = model_gate_policy();
