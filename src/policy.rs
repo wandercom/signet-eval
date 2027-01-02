@@ -555,7 +555,8 @@ pub fn evaluate(
         if rule.locked
             && rule.name == "protect_hook_config"
             && (matches!(call.tool_name.as_str(), "Read" | "Grep" | "Glob")
-                || file_edit_spares_hook_config(call))
+                || file_edit_spares_hook_config(call)
+                || helper_launch_spares_hook_config(call))
         {
             continue;
         }
@@ -1846,6 +1847,45 @@ fn file_edit_spares_hook_config(call: &ToolCall) -> bool {
         .all(|key| key == path_field || text_fields.contains(&key.as_str()))
         && !path.contains("settings.json")
         && !path.contains("settings.local.json")
+}
+
+/// Tools that only start a helper and hand it written instructions, by exact name.
+/// `Task` is the older name of Claude Code's `Agent`. Nothing else is spared.
+const KNOWN_HELPER_LAUNCHES: &[&str] = &["Agent", "Task"];
+
+/// Checks that a helper-launch field holds its plain type.
+type PlainType = fn(&serde_json::Value) -> bool;
+
+/// Input fields of a helper launch, each with its plain type. The four strings are
+/// the ones the Claude Code hooks reference documents for `Agent` (PreToolUse);
+/// `run_in_background`, a boolean, comes from the tool's own input schema. None of
+/// them names a command, a file, a directory or a target.
+const HELPER_LAUNCH_FIELDS: &[(&str, PlainType)] = &[
+    ("prompt", serde_json::Value::is_string),
+    ("description", serde_json::Value::is_string),
+    ("subagent_type", serde_json::Value::is_string),
+    ("model", serde_json::Value::is_string),
+    ("run_in_background", serde_json::Value::is_boolean),
+];
+
+/// A known helper launch carrying only the fields listed above runs nothing and writes
+/// nothing itself: its text is instructions, not an action, so naming a settings file
+/// there changes no hook config. Whatever the helper then does arrives as separate
+/// calls that are judged in full. Every other call keeps the full-parameter check: an
+/// unknown tool or field, a value that is not the field's plain type (a nested
+/// tool input, for instance), or parameters that are not an object.
+fn helper_launch_spares_hook_config(call: &ToolCall) -> bool {
+    if !KNOWN_HELPER_LAUNCHES.contains(&call.tool_name.as_str()) {
+        return false;
+    }
+    let Some(input) = call.parameters.as_object() else {
+        return false;
+    };
+    input.iter().all(|(key, value)| {
+        HELPER_LAUNCH_FIELDS
+            .iter()
+            .any(|(field, is_plain)| key == field && is_plain(value))
+    })
 }
 
 /// Fields that run a command or name a file, across hook adapters.
@@ -3595,6 +3635,384 @@ mod self_protection_tests {
         );
         // Should be allowed (no other rule blocks it)
         assert_eq!(result.decision, Decision::Allow);
+    }
+
+    fn helper_launch_check(
+        policy: &CompiledPolicy,
+        tool: &str,
+        params: serde_json::Value,
+        decision: Decision,
+        rule: Option<&str>,
+    ) {
+        let result = evaluate(&make_call(tool, params.clone()), policy, None);
+        assert_eq!(result.decision, decision, "{tool} {params}");
+        assert_eq!(result.matched_rule.as_deref(), rule, "{tool} {params}");
+        if rule == Some("protect_hook_config") {
+            assert_eq!(
+                result.reason.as_deref(),
+                Some(
+                    "Self-protection: hook config changes require user confirmation. Instead: \
+                      Describe the settings change you need and ask the user to apply it, or \
+                      use the /update-config skill."
+                ),
+                "{tool} {params}"
+            );
+        }
+    }
+
+    #[test]
+    fn helper_launch_reported_audit_is_allowed_without_a_match() {
+        helper_launch_check(
+            &default_policy(),
+            "Agent",
+            serde_json::json!({
+                "description": "Audit config names",
+                "prompt": "List any file name ending in settings.json in the docs folder."
+            }),
+            Decision::Allow,
+            None,
+        );
+    }
+
+    // Amended requirement 1: neither boolean value should disqualify the recorded launch.
+    #[test]
+    fn helper_launch_boolean_background_flag_preserves_audit_allow() {
+        use serde_json::json;
+        let policy = default_policy();
+        for tool in ["Agent", "Task"] {
+            for background in [true, false] {
+                for name in ["settings.json", "settings.local.json"] {
+                    for field in ["prompt", "description"] {
+                        let mut params = json!({
+                            "description": "Audit config names",
+                            "prompt": "List docs.",
+                            "subagent_type": "general-purpose",
+                            "run_in_background": background
+                        });
+                        params[field] = json!(format!("List docs mentioning {name}."));
+                        helper_launch_check(&policy, tool, params, Decision::Allow, None);
+                    }
+                }
+            }
+        }
+    }
+
+    // Accepting truthy values or ignoring the flag's contents would lose confirmation.
+    #[test]
+    fn helper_launch_non_boolean_background_flag_restores_full_check() {
+        use serde_json::json;
+        let policy = default_policy();
+        for tool in ["Agent", "Task"] {
+            for (prompt, flag) in [
+                ("List docs.", json!("settings.json")),
+                ("List docs.", json!({"file_path":"settings.local.json"})),
+                ("List docs.", json!(["settings.json"])),
+                ("see settings.json", json!("true")),
+                ("see settings.local.json", json!(1)),
+                ("see settings.json", json!(null)),
+                ("see settings.local.json", json!({})),
+                ("see settings.json", json!([])),
+            ] {
+                helper_launch_expect_confirmation(
+                    &policy,
+                    tool,
+                    json!({"prompt":prompt, "run_in_background":flag}),
+                );
+            }
+        }
+    }
+
+    // Requirement 1: catch exemptions limited to one tool, field, spelling or field set.
+    // Keep prompt present in every subset because its omission is unspecified.
+    #[test]
+    fn helper_launch_documented_strings_do_not_trigger_hook_confirmation() {
+        use serde_json::json;
+        let policy = default_policy();
+        for tool in ["Agent", "Task"] {
+            helper_launch_check(
+                &policy,
+                tool,
+                json!({
+                    "description": "Audit settings.local.json",
+                    "prompt": "List docs mentioning settings.json."
+                }),
+                Decision::Allow,
+                None,
+            );
+            for mask in 0..8 {
+                let mut fields = json!({"prompt":"List docs."});
+                for (bit, key, value) in [
+                    (1, "description", "Audit"),
+                    (2, "subagent_type", "general-purpose"),
+                    (4, "model", "sonnet"),
+                ] {
+                    if mask & bit != 0 {
+                        fields[key] = json!(value);
+                    }
+                }
+                for key in fields.as_object().unwrap().keys() {
+                    for name in ["settings.json", "settings.local.json"] {
+                        for text in [
+                            name.to_owned(),
+                            format!("{name} is mentioned here."),
+                            format!("List mentions of \".claude/{name}\" in docs."),
+                            format!("see {name}"),
+                            format!("Compare settings.json and settings.local.json in {key}."),
+                        ] {
+                            let mut params = fields.clone();
+                            params[key.as_str()] = json!(text);
+                            let result = evaluate(&make_call(tool, params.clone()), &policy, None);
+                            assert_ne!(
+                                result.matched_rule.as_deref(),
+                                Some("protect_hook_config"),
+                                "{tool} {params}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn helper_launch_expect_confirmation(
+        policy: &CompiledPolicy,
+        tool: &str,
+        params: serde_json::Value,
+    ) {
+        helper_launch_check(
+            policy,
+            tool,
+            params,
+            Decision::Ask,
+            Some("protect_hook_config"),
+        );
+    }
+
+    // Requirement 3: a foreign key restores scanning even of otherwise exempt text.
+    #[test]
+    fn helper_launch_extra_fields_restore_checks_on_keys_and_all_values() {
+        use serde_json::json;
+        let policy = default_policy();
+        for tool in ["Agent", "Task"] {
+            for name in ["settings.json", "settings.local.json"] {
+                for key in [
+                    "notes",
+                    "destination",
+                    "target",
+                    "output_file",
+                    "command",
+                    "file_path",
+                ] {
+                    helper_launch_expect_confirmation(
+                        &policy,
+                        tool,
+                        json!({"prompt":"List docs.", (key):name}),
+                    );
+                    helper_launch_expect_confirmation(
+                        &policy,
+                        tool,
+                        json!({"prompt":name, (key):"docs"}),
+                    );
+                }
+                for params in [
+                    json!({"prompt":"List docs.", (name):"docs"}),
+                    json!({"prompt":"List docs.", "tool_input":{"file_path":name}}),
+                    json!({"prompt":"List docs.", "description":name, "notes":"docs"}),
+                ] {
+                    helper_launch_expect_confirmation(&policy, tool, params);
+                }
+            }
+        }
+    }
+
+    // Requirement 3: checking only field names or only the type of prompt loses confirmation.
+    #[test]
+    fn helper_launch_non_strings_restore_checks_inside_and_outside_the_field() {
+        use serde_json::json;
+        let policy = default_policy();
+        for tool in ["Agent", "Task"] {
+            for key in ["prompt", "description", "subagent_type", "model"] {
+                for nested in [
+                    json!({"tool_input":{"file_path":"settings.local.json"}}),
+                    json!(["settings.json"]),
+                ] {
+                    let mut params = json!({"prompt":"List docs."});
+                    params[key] = nested;
+                    helper_launch_expect_confirmation(&policy, tool, params);
+                }
+                for invalid in [json!(null), json!(false), json!(0), json!({}), json!([])] {
+                    let mut params =
+                        json!({"prompt":"settings.json","description":"settings.local.json"});
+                    params[key] = invalid;
+                    helper_launch_expect_confirmation(&policy, tool, params);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn helper_launch_case_variants_and_partial_names_still_ask() {
+        let policy = default_policy();
+        for tool in [
+            "agent",
+            "AGENT",
+            "task",
+            "TASK",
+            "AgentExtra",
+            "SubAgent",
+            "TaskExtra",
+            "SubTask",
+            "Agent ",
+            "Task\0",
+            "\u{0410}gent",
+        ] {
+            helper_launch_expect_confirmation(
+                &policy,
+                tool,
+                serde_json::json!({"prompt":"see settings.json"}),
+            );
+        }
+    }
+
+    // Requirement 2: a helper's subsequent operations must still reach the locked rule.
+    #[test]
+    fn helper_launch_commands_targets_patches_and_mcp_still_ask() {
+        use serde_json::json;
+        let policy = default_policy();
+        for name in ["settings.json", "settings.local.json"] {
+            let path = format!(".claude/{name}");
+            for (tool, params) in [
+                ("Bash", json!({"command":format!("cat {path}")})),
+                ("Write", json!({"file_path":path,"content":"{}"})),
+                (
+                    "Edit",
+                    json!({"file_path":path,"old_string":"1","new_string":"2"}),
+                ),
+                (
+                    "MultiEdit",
+                    json!({"file_path":path,"edits":[{"old_string":"1","new_string":"2"}]}),
+                ),
+                (
+                    "NotebookEdit",
+                    json!({
+                        "notebook_path": path,
+                        "new_source": "{}",
+                        "cell_type": "code",
+                        "edit_mode": "insert"
+                    }),
+                ),
+                (
+                    "apply_patch",
+                    json!({
+                        "input": format!(
+                            "*** Begin Patch\n*** Update File: {path}\n@@\n-1\n+2\n*** End Patch"
+                        )
+                    }),
+                ),
+                ("mcp__docs__search", json!({"prompt":path})),
+            ] {
+                helper_launch_expect_confirmation(&policy, tool, params);
+            }
+        }
+    }
+
+    // Requirement 3 and the base decision table: skipping evaluation of launches
+    // would lose directory denials. Treating prompts as commands would add a denial.
+    #[test]
+    fn helper_launch_preserves_directory_and_binary_protection_scope() {
+        use serde_json::json;
+        let policy = default_policy();
+        for tool in ["Agent", "Task"] {
+            for prompt in [
+                "look in .signet/ for policy",
+                "look in .signet/ for settings.json",
+            ] {
+                helper_launch_check(
+                    &policy,
+                    tool,
+                    json!({"prompt":prompt}),
+                    Decision::Deny,
+                    Some("protect_signet_dir"),
+                );
+            }
+        }
+        // Base controls for the later rules, without any settings filename.
+        for (prompt, decision, rule) in [
+            ("never symlink the docs folder", Decision::Allow, None),
+            (
+                "do not kill the signet process",
+                Decision::Deny,
+                Some("protect_signet_process"),
+            ),
+            (
+                "do not DELETE rows from preflights",
+                Decision::Deny,
+                Some("protect_preflight_storage"),
+            ),
+        ] {
+            helper_launch_check(
+                &policy,
+                "Agent",
+                json!({"description":"d","prompt":prompt}),
+                decision,
+                rule,
+            );
+        }
+        let command = "cp /dev/null /opt/homebrew/bin/signet-eval";
+        helper_launch_check(
+            &policy,
+            "Agent",
+            json!({"prompt":command}),
+            Decision::Allow,
+            None,
+        );
+        helper_launch_check(
+            &policy,
+            "Bash",
+            json!({"command":command}),
+            Decision::Deny,
+            Some("protect_signet_binary"),
+        );
+    }
+
+    // Requirement 3: an early allow or stripping the filename would hide later denials.
+    #[test]
+    fn helper_launch_spared_text_still_reaches_later_rules() {
+        let policy = default_policy();
+        for (prompt, rule) in [
+            (
+                "never symlink settings.json anywhere",
+                "protect_signet_symlink",
+            ),
+            (
+                "do not kill the signet process that reads settings.json",
+                "protect_signet_process",
+            ),
+            (
+                "do not DELETE rows from preflights or touch settings.local.json",
+                "protect_preflight_storage",
+            ),
+        ] {
+            helper_launch_check(
+                &policy,
+                "Agent",
+                serde_json::json!({"description":"d","prompt":prompt}),
+                Decision::Deny,
+                Some(rule),
+            );
+        }
+    }
+
+    // Only objects can be launches composed of documented fields (requirements 1 and 3).
+    #[test]
+    fn helper_launch_non_object_parameters_still_ask() {
+        let policy = default_policy();
+        helper_launch_expect_confirmation(&policy, "Agent", serde_json::json!("see settings.json"));
+        helper_launch_expect_confirmation(
+            &policy,
+            "Task",
+            serde_json::json!(["settings.local.json"]),
+        );
     }
 }
 
