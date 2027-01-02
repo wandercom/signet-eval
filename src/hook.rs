@@ -584,8 +584,11 @@ pub fn run_hook_with_adapter(
     };
     install_hook_session(&raw_input);
 
+    // Pinned (headless) policies can't be switched off from inside the sandbox
+    let pinned = crate::policy_signature::pinned();
+
     // Full disable — bypass everything silently (global or session-scoped)
-    if crate::vault::is_disabled_file() || crate::vault::is_session_disabled() {
+    if !pinned && (crate::vault::is_disabled_file() || crate::vault::is_session_disabled()) {
         emit_allow(adapter, HookEvent::PreToolUse);
         return 0;
     }
@@ -612,7 +615,7 @@ pub fn run_hook_with_adapter(
     // Check if paused — if so, only enforce locked (self-protection) rules
     // File-based global pause OR session-scoped global pause from pauses.json
     attach_agent_model(&raw_input, policy, vault, &mut call);
-    if crate::vault::is_paused_file() || crate::vault::is_globally_paused_json() {
+    if !pinned && (crate::vault::is_paused_file() || crate::vault::is_globally_paused_json()) {
         let result = policy::evaluate(&call, policy, vault);
         if result.decision == Decision::Deny && result.matched_locked {
             // Self-protection: locked deny always enforced during pause
@@ -645,7 +648,7 @@ pub fn run_hook_with_adapter(
     // Per-rule pause: if the matched (non-locked) rule is paused, allow silently
     let result = if result.decision != Decision::Allow && !result.matched_locked {
         if let Some(ref rule_name) = result.matched_rule {
-            if crate::vault::is_rule_paused(rule_name) {
+            if !pinned && crate::vault::is_rule_paused(rule_name) {
                 EvaluationResult {
                     decision: Decision::Allow,
                     ..result

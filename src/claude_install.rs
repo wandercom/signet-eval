@@ -215,7 +215,7 @@ pub fn install_modern() -> Result<Value, &'static str> {
     Ok(
         json!({"protocol_version":1,"owner":"signet-eval","status":"installed",
         "plugin_path":plugin,"backup_path":backup,"legacy_handlers_retired":retired,
-        "enforcement_disabled":crate::vault::is_disabled_file(),
+        "enforcement_disabled":crate::vault::is_disabled_file() && !crate::policy_signature::pinned(),
         "message":"Embedded modern adapter installed. Restart Claude; enforcement disabled state was not changed."}),
     )
 }
